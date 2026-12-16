@@ -2,7 +2,7 @@
 
 A free darts scoring web app for iPhone. Point the phone's camera at the board and it scores each dart automatically.
 
-Open it at https://hihorek.github.io/dart-cam/ in Safari, then use Share > Add to Home Screen.
+Open it at https://hihorek.github.io/Dart-cam/ in Safari, then use Share > Add to Home Screen.
 
 ## Files
 
