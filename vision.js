@@ -212,89 +212,181 @@
     return best;
   }
 
-  // Find where a dart meets the board. A dart seen at an angle is a long shape with a
-  // thin end (tip and barrel) and a wide end (flight); we take the far point of the thin end.
-  // If the shape is roughly round (dart seen head-on) we use its centre.
-  function findTip(blob, w) {
+  // ---------- Camera geometry ----------
+
+  // Estimate the camera's focal length (pixels) from the board homography (board mm -> image),
+  // assuming square pixels and the optical centre at (cx, cy). Returns null if it can't tell.
+  function estimateFocal(Hb2i, cx, cy) {
+    const T = [1, 0, -cx, 0, 1, -cy, 0, 0, 1];
+    const B = mul3(T, Hb2i);
+    const b1 = [B[0], B[3], B[6]], b2 = [B[1], B[4], B[7]];
+    const ests = [];
+    const d1 = b1[2] * b2[2];
+    if (Math.abs(d1) > 1e-12) ests.push({ f2: -(b1[0] * b2[0] + b1[1] * b2[1]) / d1, wgt: Math.abs(d1) });
+    const d2 = b1[2] * b1[2] - b2[2] * b2[2];
+    if (Math.abs(d2) > 1e-12) ests.push({ f2: -(b1[0] ** 2 + b1[1] ** 2 - b2[0] ** 2 - b2[1] ** 2) / d2, wgt: Math.abs(d2) });
+    let s = 0, wsum = 0;
+    for (const e of ests) if (e.f2 > 0) { s += Math.sqrt(e.f2) * e.wgt; wsum += e.wgt; }
+    return wsum ? s / wsum : null;
+  }
+
+  function mul3(a, b) {
+    const o = new Array(9);
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+    return o;
+  }
+
+  // Vanishing point of lines sticking straight out of the board (homogeneous [x, y, w]).
+  // A dart's image lies close to the line through its tip and this point, and its tip is the
+  // end nearer to it.
+  function boardNormalVanishing(Hb2i, f, cx, cy) {
+    const Kinv = [1 / f, 0, -cx / f, 0, 1 / f, -cy / f, 0, 0, 1];
+    const A = mul3(Kinv, Hb2i);
+    let h1 = [A[0], A[3], A[6]], h2 = [A[1], A[4], A[7]], h3 = [A[2], A[5], A[8]];
+    let lam = 2 / (Math.hypot(...h1) + Math.hypot(...h2));
+    if (h3[2] * lam < 0) lam = -lam; // board must be in front of the camera
+    const r1 = h1.map((v) => v * lam), r2 = h2.map((v) => v * lam);
+    const r3 = [r1[1] * r2[2] - r1[2] * r2[1], r1[2] * r2[0] - r1[0] * r2[2], r1[0] * r2[1] - r1[1] * r2[0]];
+    return [f * r3[0] + cx * r3[2], f * r3[1] + cy * r3[2], r3[2]];
+  }
+
+  // Where a dart enters the board, using the camera geometry:
+  //  1. fit the dart's main line through the blob (falling back to the line towards the
+  //     vanishing point if the fit looks wrong, e.g. a shadow is merged in);
+  //  2. take the end of that line nearer the vanishing point (the flights are the other end);
+  //  3. follow faint changes along the line past the blob, because the thin steel point often
+  //     barely shows in the difference image.
+  function findTipGeom(blob, w, h, vp, faint, pxPerMm, maxWalk = Infinity) {
     const n = blob.length;
     let mx = 0, my = 0;
-    for (const i of blob) {
-      mx += i % w;
-      my += (i / w) | 0;
+    for (const i of blob) { mx += i % w; my += (i / w) | 0; }
+    mx /= n; my /= n;
+    // Expected direction from the flights towards the tip. `vp` is either a function giving it
+    // for a pixel, or the vanishing point of lines straight out of the board.
+    let vx, vy;
+    if (typeof vp === 'function') {
+      [vx, vy] = vp(mx, my);
+    } else if (Math.abs(vp[2]) > 1e-9) {
+      vx = vp[0] / vp[2] - mx; vy = vp[1] / vp[2] - my;
+    } else {
+      vx = vp[0]; vy = vp[1];
     }
-    mx /= n;
-    my /= n;
+    const vl = Math.hypot(vx, vy) || 1;
+    vx /= vl; vy /= vl;
+
     let sxx = 0, syy = 0, sxy = 0;
     for (const i of blob) {
       const dx = (i % w) - mx, dy = ((i / w) | 0) - my;
-      sxx += dx * dx;
-      syy += dy * dy;
-      sxy += dx * dy;
+      sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
     }
-    sxx /= n;
-    syy /= n;
-    sxy /= n;
+    sxx /= n; syy /= n; sxy /= n;
     const tr = sxx + syy, det = sxx * syy - sxy * sxy;
-    const l1 = tr / 2 + Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
-    const l2 = tr / 2 - Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
-    if (l2 > 0 && l1 / l2 < 3) return { x: mx + 0.5, y: my + 0.5, elongation: l1 / Math.max(l2, 1e-6) };
-
-    // Main axis direction.
+    const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+    const l1 = tr / 2 + disc, l2 = tr / 2 - disc;
     let ax, ay;
-    if (Math.abs(sxy) > 1e-9) {
-      ax = l1 - syy;
-      ay = sxy;
-    } else if (sxx >= syy) {
-      ax = 1;
-      ay = 0;
-    } else {
-      ax = 0;
-      ay = 1;
-    }
-    const len = Math.hypot(ax, ay);
-    ax /= len;
-    ay /= len;
+    if (Math.abs(sxy) > 1e-9) { ax = l1 - syy; ay = sxy; } else if (sxx >= syy) { ax = 1; ay = 0; } else { ax = 0; ay = 1; }
+    const al = Math.hypot(ax, ay) || 1;
+    ax /= al; ay /= al;
+    // Point the axis towards the vanishing point (towards the tip).
+    if (ax * vx + ay * vy < 0) { ax = -ax; ay = -ay; }
+    const elongation = l1 / Math.max(l2, 1e-6);
+    const cosA = ax * vx + ay * vy;
+    if (elongation < 2.5 || cosA < Math.cos((35 * Math.PI) / 180)) { ax = vx; ay = vy; }
 
-    let tmin = Infinity, tmax = -Infinity;
+    // Spread along the axis; the tip end is the far end in the axis direction.
+    let tmax = -Infinity, tmin = Infinity;
     const ts = new Float32Array(n), ps = new Float32Array(n);
-    blob.forEach((i, k) => {
+    for (let k = 0; k < n; k++) {
+      const i = blob[k];
       const dx = (i % w) - mx, dy = ((i / w) | 0) - my;
       ts[k] = dx * ax + dy * ay;
       ps[k] = -dx * ay + dy * ax;
-      if (ts[k] < tmin) tmin = ts[k];
       if (ts[k] > tmax) tmax = ts[k];
-    });
-    const span = tmax - tmin;
-    // Width of each end, measured over the outer 25% of the length.
-    const endWidth = (lo, hi) => {
-      let s = 0, s2 = 0, c = 0;
-      for (let k = 0; k < n; k++) {
-        if (ts[k] >= lo && ts[k] <= hi) {
-          s += ps[k];
-          s2 += ps[k] * ps[k];
-          c++;
+      if (ts[k] < tmin) tmin = ts[k];
+    }
+    // Centre line near the tip: median sideways offset of the front 20% of the blob.
+    const front = [];
+    const cut = tmax - (tmax - tmin) * 0.2;
+    for (let k = 0; k < n; k++) if (ts[k] >= cut) front.push(ps[k]);
+    front.sort((a, b) => a - b);
+    const pc = front.length ? front[front.length >> 1] : 0;
+    let tx = mx + ax * tmax - ay * pc, ty = my + ay * tmax + ax * pc;
+
+    // Follow the dart forward past the blob. `faint` is a function giving how a pixel changed
+    // (0 none, 1 shadow-like, 2 object-like): a grey barrel on a white segment looks like a
+    // shadow, so we walk through both, but we end on the last object-like pixel, because the
+    // steel point shows as object-like and a shadow beyond the tip does not.
+    if (faint) {
+      // The whole dart can't be longer on screen than maxWalk, measured from the flights' end.
+      const maxExt = Math.max(3, Math.min(90 * pxPerMm, maxWalk - (tmax - tmin)));
+      // Walk forward one pixel at a time, letting the path bend slightly to stay on the dart
+      // (the fitted axis is rarely exactly on the thin point).
+      let px = tx, py = ty, off = 0, gap = 0;
+      let solid = null, any = null;
+      for (let s = 1; s <= maxExt; s++) {
+        let bestK = 0, bestO = 0;
+        for (const o of [0, -1, 1, -2, 2]) {
+          const lo = off + o * 0.5;
+          const x = Math.round(px + ax - ay * lo), y = Math.round(py + ay + ax * lo);
+          if (x < 0 || x >= w || y < 0 || y >= h) continue;
+          const k = +faint(y * w + x);
+          if (k > bestK) { bestK = k; bestO = lo; }
+        }
+        px += ax; py += ay;
+        if (bestK) {
+          off = bestO;
+          gap = 0;
+          const pos = [px - ay * off, py + ax * off];
+          any = pos;
+          if (bestK === 2) solid = pos;
+        } else if (++gap > 2) break;
+      }
+      if (solid) { tx = solid[0]; ty = solid[1]; }
+      else if (any && Math.hypot(any[0] - tx, any[1] - ty) <= 6 * pxPerMm) { tx = any[0]; ty = any[1]; }
+    }
+    return { x: tx + 0.5, y: ty + 0.5, elongation };
+  }
+
+  // Full camera model (board mm -> detector pixels) from the board homography and a focal length.
+  function cameraFromHomography(Hb2i, f, cx, cy) {
+    const Kinv = [1 / f, 0, -cx / f, 0, 1 / f, -cy / f, 0, 0, 1];
+    const A = mul3(Kinv, Hb2i);
+    const h1 = [A[0], A[3], A[6]], h2 = [A[1], A[4], A[7]], h3 = [A[2], A[5], A[8]];
+    let lam = 2 / (Math.hypot(...h1) + Math.hypot(...h2));
+    if (h3[2] * lam < 0) lam = -lam;
+    const r1 = h1.map((v) => v * lam), r2 = h2.map((v) => v * lam), t = h3.map((v) => v * lam);
+    const r3 = [r1[1] * r2[2] - r1[2] * r2[1], r1[2] * r2[0] - r1[0] * r2[2], r1[0] * r2[1] - r1[1] * r2[0]];
+    const project = (X, Y, Z) => {
+      const x = X * r1[0] + Y * r2[0] + Z * r3[0] + t[0];
+      const y = X * r1[1] + Y * r2[1] + Z * r3[1] + t[1];
+      const z = X * r1[2] + Y * r2[2] + Z * r3[2] + t[2];
+      return [(f * x) / z + cx, (f * y) / z + cy];
+    };
+    return { project, r3, f, cx, cy };
+  }
+
+  // Pixels connected to `seed` through pixels where ok(i) is true (seed included).
+  function growInto(seed, w, h, ok) {
+    const seen = new Uint8Array(w * h);
+    const out = [];
+    const stack = [];
+    for (const i of seed) { if (!seen[i]) { seen[i] = 1; stack.push(i); } }
+    while (stack.length) {
+      const i = stack.pop();
+      out.push(i);
+      const x = i % w, y = (i / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= w) continue;
+          const j = yy * w + xx;
+          if (!seen[j] && ok(j)) { seen[j] = 1; stack.push(j); }
         }
       }
-      if (c < 2) return 0;
-      const m = s / c;
-      return Math.sqrt(Math.max(0, s2 / c - m * m));
-    };
-    const wMin = endWidth(tmin, tmin + span * 0.25);
-    const wMax = endWidth(tmax - span * 0.25, tmax);
-    const tipAtMin = wMin <= wMax;
-
-    // Average the pixels in the last 6% of the thin end to get a stable tip point.
-    const edge = span * 0.06;
-    let sx = 0, sy = 0, c = 0;
-    for (let k = 0; k < n; k++) {
-      const inEnd = tipAtMin ? ts[k] <= tmin + edge : ts[k] >= tmax - edge;
-      if (inEnd) {
-        sx += blob[k] % w;
-        sy += (blob[k] / w) | 0;
-        c++;
-      }
     }
-    return { x: sx / c + 0.5, y: sy / c + 0.5, elongation: l1 / Math.max(l2, 1e-6) };
+    return out;
   }
 
   // ---------- Camera movement ----------
@@ -379,6 +471,15 @@
       this.sensitivity = opts.sensitivity ?? 28; // grey-level change counted as different
       this.motionThreshold = opts.motionThreshold ?? 20;
       this.settleFrames = opts.settleFrames ?? 4;
+      // Camera model for working out which end of a dart is the tip. opts.camera gives the
+      // focal length and optical centre in this detector's pixels, if known.
+      const Hb2i = invert3(this.H);
+      const cam = opts.camera || {};
+      const cx = cam.cx ?? this.w / 2, cy = cam.cy ?? this.h / 2;
+      const f = cam.f || estimateFocal(Hb2i, cx, cy) || 0.75 * this.w;
+      this.vp = boardNormalVanishing(Hb2i, f, cx, cy);
+      this.cam3 = cameraFromHomography(Hb2i, f, cx, cy);
+      this.Hb2i = Hb2i;
       const { mask, count } = buildBoardMask(this.H, this.w, this.h, 240);
       this.mask = mask;
       this.maskCount = count;
@@ -395,6 +496,34 @@
       this.still = 0;
       this.dartsThisTurn = 0;
       this.lastDiff = null;
+    }
+
+    // Which way a dart near pixel (x, y) runs on screen, from its flights towards its tip.
+    // Darts stick out of the board with the back drooping about 12 degrees; perspective and
+    // that droop together decide the direction.
+    tipDirection(x, y) {
+      const [X, Y] = applyHomography(this.H, x, y);
+      const r = (12 * Math.PI) / 180;
+      const [x0, y0] = this.cam3.project(X, Y, 0);
+      const [x1, y1] = this.cam3.project(X, Y - 100 * Math.sin(r), 100 * Math.cos(r));
+      return [x0 - x1, y0 - y1];
+    }
+
+    // How long a whole dart looks on screen near these pixels, at the most it could
+    // (straight out, or drooping up to 30 degrees). Limits how far we follow it.
+    dartLengthPx(pixels) {
+      let mx = 0, my = 0;
+      for (const i of pixels) { mx += i % this.w; my += (i / this.w) | 0; }
+      mx /= pixels.length; my /= pixels.length;
+      const [X, Y] = applyHomography(this.H, mx, my);
+      const [x0, y0] = this.cam3.project(X, Y, 0);
+      let best = 0;
+      for (const a of [0, 15, 30]) {
+        const r = (a * Math.PI) / 180;
+        const [x1, y1] = this.cam3.project(X, Y - 150 * Math.sin(r), 150 * Math.cos(r));
+        best = Math.max(best, Math.hypot(x1 - x0, y1 - y0));
+      }
+      return best;
     }
 
     // Call when the board has been cleared by hand.
@@ -444,12 +573,35 @@
         // Something big is in the way (a person). Wait for it to move.
         return { type: 'blocked' };
       }
-      const blob = largestBlob(map, this.w, this.h);
-      if (blob.length < this.minDart) {
+      // How each pixel changed: 0 = not, 1 = darker like a shadow, 2 = like an object.
+      const faintT = this.sensitivity * 0.5;
+      const ref = this.ref;
+      const mask = this.mask;
+      const kind = (i) => {
+        if (!mask[i]) return 0;
+        const g = gray[i], r = ref[i];
+        if (Math.abs(g - r) <= faintT) return 0;
+        // Getting darker by a shadow-like amount, or anything getting darker on a black segment
+        // (darts show up lighter than black), looks like a shadow.
+        return g < r && (r <= 45 || (g >= r * 0.2 && g <= r * 0.78)) ? 1 : 2;
+      };
+      // Find the dart itself, leaving out its shadow where we can tell them apart.
+      const obj = new Uint8Array(map.length);
+      for (let i = 0; i < map.length; i++) if (map[i] && kind(i) === 2) obj[i] = 1;
+      let blob = largestBlob(obj, this.w, this.h);
+      if (blob.length < this.minDart * 0.5) blob = largestBlob(map, this.w, this.h);
+      if (blob.length < this.minDart * 0.5) {
         this.ref = gray;
         return null;
       }
-      const tip = findTip(blob, this.w);
+      // Pixels per mm near the dart, to size the search for the faint steel point.
+      const c = applyHomography(this.H, blob[0] % this.w, (blob[0] / this.w) | 0);
+      const p0 = applyHomography(this.Hb2i, c[0], c[1]), p1 = applyHomography(this.Hb2i, c[0] + 10, c[1]);
+      const pxPerMm = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / 10;
+      // Grow the dart into nearby object-like changes (to take in the thin point), then find
+      // its front end and follow it to where it meets the board.
+      const comp = growInto(blob, this.w, this.h, (i) => kind(i) === 2);
+      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirection(x, y), kind, pxPerMm, this.dartLengthPx(comp));
       const board = applyHomography(this.H, tip.x, tip.y);
       const score = scoreAt(board[0], board[1]);
       this.ref = gray;
@@ -462,7 +614,8 @@
     RING, SEGMENTS, CAL_NUMBERS, CAL_BOARD_POINTS,
     computeHomography, applyHomography, invert3,
     scoreAt, throwLabel,
-    toGray, buildBoardMask, diffMap, largestBlob, findTip, estimateShift,
+    toGray, buildBoardMask, diffMap, largestBlob, findTipGeom, estimateShift,
+    estimateFocal, boardNormalVanishing, cameraFromHomography,
     DartDetector,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

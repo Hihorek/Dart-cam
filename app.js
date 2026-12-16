@@ -46,7 +46,7 @@
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
       });
     } catch (e) {
       setMessage('Camera permission was refused. Allow camera access for this site in Settings > Safari > Camera.');
@@ -57,8 +57,6 @@
     await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, { once: true })));
     proc.width = PROC_WIDTH;
     proc.height = Math.round((PROC_WIDTH * video.videoHeight) / video.videoWidth);
-    debugCanvas.width = proc.width;
-    debugCanvas.height = proc.height;
     $('startBtn').textContent = 'Camera on';
     $('startBtn').classList.remove('primary');
     requestWakeLock();
@@ -209,20 +207,72 @@
   overlay.addEventListener('pointerup', endDrag);
   overlay.addEventListener('pointercancel', endDrag);
 
+  // The detector works on a close-up of the board cut from the full-resolution video, so a
+  // dart covers several times more pixels than in a scaled-down whole frame.
+  const roiCanvas = document.createElement('canvas');
+  const rctx = roiCanvas.getContext('2d', { willReadFrequently: true });
+  const ROI_MAX = 720;
+  let roi = null; // {x, y, w, h} in video pixels, and scale to detector pixels
+
+  function computeRoi(pts) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const Hb = V.computeHomography(V.CAL_BOARD_POINTS, pts.map(([x, y]) => [x * vw, y * vh]));
+    if (!Hb) return null;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let k = 0; k < 48; k++) {
+      // 250 mm covers the number ring plus flights sticking out past the edge.
+      const a = (k / 48) * Math.PI * 2;
+      const [x, y] = V.applyHomography(Hb, 250 * Math.cos(a), 250 * Math.sin(a));
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+    }
+    x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0));
+    x1 = Math.min(vw, Math.ceil(x1)); y1 = Math.min(vh, Math.ceil(y1));
+    if (x1 - x0 < 40 || y1 - y0 < 40) return null;
+    const scale = Math.min(1, ROI_MAX / Math.max(x1 - x0, y1 - y0));
+    // Focal length from the board's shape, for working out which way darts point on screen.
+    let f = V.estimateFocal(Hb, vw / 2, vh / 2);
+    if (!f || f < 0.4 * vw || f > 3 * vw) f = 0.75 * vw;
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0, scale, f };
+  }
+
+  function grabRoi() {
+    rctx.drawImage(video, roi.x, roi.y, roi.w, roi.h, 0, 0, roiCanvas.width, roiCanvas.height);
+    return V.toGray(rctx.getImageData(0, 0, roiCanvas.width, roiCanvas.height).data, roiCanvas.width, roiCanvas.height);
+  }
+
   function buildDetector() {
-    if (!cal || !proc.width) return;
-    const pts = currentPoints().map(([x, y]) => [x * proc.width, y * proc.height]);
-    const H = V.computeHomography(pts, V.CAL_BOARD_POINTS);
+    if (!cal || !proc.width || !video.videoWidth) return;
+    const pts = currentPoints();
+    roi = computeRoi(pts);
+    if (!roi) { setMessage('Those points did not work. Please set up the board again.'); return; }
+    roiCanvas.width = Math.round(roi.w * roi.scale);
+    roiCanvas.height = Math.round(roi.h * roi.scale);
+    debugCanvas.width = roiCanvas.width;
+    debugCanvas.height = roiCanvas.height;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const toRoi = ([x, y]) => [(x * vw - roi.x) * roi.scale, (y * vh - roi.y) * roi.scale];
+    const H = V.computeHomography(pts.map(toRoi), V.CAL_BOARD_POINTS);
     if (!H) { setMessage('Those points did not work. Please set up the board again.'); return; }
     detector = new V.DartDetector({
-      width: proc.width, height: proc.height, homography: H, sensitivity: +$('sens').value,
+      width: roiCanvas.width,
+      height: roiCanvas.height,
+      homography: H,
+      sensitivity: +$('sens').value,
+      camera: { f: roi.f * roi.scale, cx: (vw / 2 - roi.x) * roi.scale, cy: (vh / 2 - roi.y) * roi.scale },
     });
     syncDetector();
     setStatus('Watching the board', 'ok');
   }
 
+  // Detector pixel -> fraction of the whole picture.
+  function roiToNorm(x, y) {
+    return [(x / roi.scale + roi.x) / video.videoWidth, (y / roi.scale + roi.y) / video.videoHeight];
+  }
+
   // Check whether the camera has slid since setup and, if so, move the board outline with it.
-  function realign(gray) {
+  // Works on the scaled-down whole frame, since the board may have slid out of the close-up.
+  function realign() {
+    const gray = grabFrame();
     if (!calRefGray || !cal || cal.w !== proc.width || cal.h !== proc.height || calRefGray.length !== gray.length) return false;
     if (!calRefMask) {
       const pts = cal.points.map(([x, y]) => [x * proc.width, y * proc.height]);
@@ -235,7 +285,7 @@
     if (!moved || r.cost > 18 || r.cost > r.startCost * 0.6) return false;
     offset = { dx: r.dx, dy: r.dy };
     buildDetector();
-    if (detector) { detector.ref = gray; detector.prev = gray; }
+    if (detector) { const g = grabRoi(); detector.ref = g; detector.prev = g; }
     setMessage('The camera moved a little, so I lined the board up again.');
     draw();
     return true;
@@ -245,25 +295,25 @@
   function tick() {
     if (calibrating) return;
     if (!detector || video.readyState < 2) return;
-    const gray = grabFrame();
+    const gray = grabRoi();
     const ev = detector.processFrame(gray);
     if ($('debugChk').checked) drawDebug();
     if (pendingAlign && !detector.moving && detector.still >= detector.settleFrames) {
       pendingAlign = false;
-      realign(gray);
+      realign();
       return;
     }
     if (!ev) return;
     if (ev.type === 'moving') setStatus('Movement…', 'warn');
     else setStatus('Watching the board', 'ok');
     if (ev.type === 'dart') {
-      addDart(ev.score, [ev.tipPx.x / proc.width, ev.tipPx.y / proc.height]);
+      addDart(ev.score, roiToNorm(ev.tipPx.x, ev.tipPx.y));
     } else if (ev.type === 'cleared') {
-      realign(gray);
+      realign();
       nextTurn();
     } else if (ev.type === 'blocked') {
       // A big change is either someone standing in front or the phone being bumped.
-      if (!realign(gray)) setStatus('Something is in front of the board', 'warn');
+      if (!realign()) setStatus('Something is in front of the board', 'warn');
     }
   }
 
@@ -282,70 +332,37 @@
     ctx.putImageData(img, 0, 0);
   }
 
-  // ---------- Game (X01, double out) ----------
-  let game;
-  function newGame() {
-    const names = $('playersInput').value.split(',').map((s) => s.trim()).filter(Boolean);
-    const start = parseInt($('startInput').value, 10) || 501;
-    game = {
-      start,
-      players: (names.length ? names : ['Player 1']).map((name) => ({ name, score: start })),
-      current: 0,
-      darts: [], // {score, pos}
-      history: [],
-      winner: null,
-    };
-    saveJSON('dartcam.players', $('playersInput').value);
-    render();
+  // ---------- Games ----------
+  const G = window.DartGames;
+  let game = null; // the current match (see games.js)
+
+  function startMatch(gameId, names, opts) {
+    game = G.newMatch(gameId, names.length ? names : ['Player 1'], opts);
+    afterChange();
   }
 
-  function turnState() {
-    const p = game.players[game.current];
-    let remaining = p.score;
-    let bust = false, won = false;
-    for (const d of game.darts) {
-      remaining -= d.score.points;
-      if (remaining < 0 || remaining === 1 || (remaining === 0 && d.score.multiplier !== 2)) { bust = true; break; }
-      if (remaining === 0) { won = true; break; }
-    }
-    const total = game.darts.reduce((s, d) => s + d.score.points, 0);
-    const locked = bust || won || game.darts.length >= 3;
-    return { remaining: bust ? p.score : remaining, bust, won, total, locked };
+  function loadMatch() {
+    const saved = loadJSON('dartcam.match');
+    if (saved && G.byId[saved.game]) { game = saved; return true; }
+    return false;
   }
+
+  function turnInfo() { return G.evalTurn(game); }
 
   function addDart(score, pos) {
-    if (game.winner) return;
-    if (turnState().locked) return;
+    if (game.winner || turnInfo().locked) return;
     game.darts.push({ score, pos });
     afterChange();
   }
 
   function nextTurn() {
     if (game.winner) { syncDetector(); return; }
-    const st = turnState();
-    const p = game.players[game.current];
-    game.history.push({ player: game.current, darts: game.darts, before: p.score });
-    if (st.won) {
-      p.score = 0;
-      game.winner = p.name;
-    } else if (!st.bust) {
-      p.score = st.remaining;
-    }
-    if (!game.winner) game.current = (game.current + 1) % game.players.length;
-    game.darts = [];
+    G.commitTurn(game);
     afterChange();
   }
 
   function undo() {
-    if (game.darts.length) {
-      game.darts.pop();
-    } else if (game.history.length) {
-      const h = game.history.pop();
-      game.winner = null;
-      game.current = h.player;
-      game.players[h.player].score = h.before;
-      game.darts = h.darts;
-    }
+    G.undo(game);
     afterChange();
   }
 
@@ -353,38 +370,70 @@
   // we tell it three darts are in, so the next change it sees counts as pulling them out.
   function syncDetector() {
     if (!detector || !game) return;
-    detector.dartsThisTurn = turnState().locked || game.winner ? 3 : game.darts.length;
+    detector.dartsThisTurn = game.winner || turnInfo().locked ? 3 : game.darts.length;
   }
 
   function afterChange() {
+    saveJSON('dartcam.match', game);
     syncDetector();
     render();
   }
 
   function render() {
-    const st = turnState();
-    const wrap = $('players');
-    wrap.innerHTML = '';
-    game.players.forEach((p, i) => {
-      const div = document.createElement('div');
-      div.className = 'player' + (i === game.current && !game.winner ? ' active' : '');
-      const shown = i === game.current && !game.winner ? st.remaining : p.score;
-      div.innerHTML = `<div class="name"></div><div class="score">${shown}</div>`;
-      div.querySelector('.name').textContent = p.name;
-      wrap.appendChild(div);
-    });
+    const def = G.gameOf(game);
+    const ev = turnInfo();
+    $('gameName').textContent = def.name;
+    $('players').innerHTML = def.view(game, ev);
     document.querySelectorAll('.chip').forEach((chip, i) => {
       const d = game.darts[i];
       chip.textContent = d ? d.score.label : '–';
       chip.classList.toggle('empty', !d);
     });
-    $('turnTotal').textContent = st.total;
-    if (game.winner) setMessage(`${game.winner} wins! Start a new game from Settings.`);
-    else if (st.bust) setMessage('Bust! Pull your darts.');
-    else if (st.won) setMessage('Checkout! Pull your darts.');
-    else if (game.darts.length >= 3) setMessage('Pull your darts for the next player.');
-    else if (!calibrating && detector) setMessage(`${game.players[game.current].name} to throw.`);
+    $('turnTotal').textContent = ev.summary;
+    const name = game.players[game.current].name;
+    let msg;
+    if (game.winner) msg = `${game.winner} wins! Tap "New game" to play again.`;
+    else if (ev.message) msg = `${ev.message} Pull your darts.`;
+    else if (ev.locked) msg = 'Pull your darts for the next player.';
+    else {
+      const hint = def.hint ? def.hint(game, ev, game.darts) : '';
+      msg = `${name} to throw.${hint ? ' ' + hint : ''}`;
+    }
+    if (!calibrating) setMessage(msg);
     draw();
+  }
+
+  // ---------- Choosing a game ----------
+  let pickId = loadJSON('dartcam.lastGame') || 'x01';
+  function openPicker() {
+    const list = $('gameList');
+    list.innerHTML = G.GAMES.map((g) => `<button class="game${g.id === pickId ? ' sel' : ''}" data-id="${g.id}"><b>${G.esc(g.name)}</b><span>${G.esc(g.blurb)}</span></button>`).join('');
+    list.querySelectorAll('button').forEach((b) => (b.onclick = () => { pickId = b.dataset.id; openPicker(); }));
+    const def = G.byId[pickId];
+    const savedOpts = loadJSON('dartcam.opts.' + pickId) || {};
+    $('gameOpts').innerHTML = def.options.map((o) => `<label>${G.esc(o.label)}<select data-key="${o.key}">${o.choices.map(([v, l]) =>
+      `<option value="${G.esc(v)}"${String(savedOpts[o.key] ?? o.def) === String(v) ? ' selected' : ''}>${G.esc(l)}</option>`).join('')}</select></label>`).join('');
+    $('pickRules').innerHTML = def.rules.map((r) => `<p>${G.esc(r)}</p>`).join('');
+    $('pickNote').textContent = def.minPlayers > 1 ? `Needs at least ${def.minPlayers} players.` : '';
+    $('picker').style.display = 'flex';
+  }
+  function startPicked() {
+    const def = G.byId[pickId];
+    const names = $('playersInput').value.split(',').map((s) => s.trim()).filter(Boolean);
+    if (names.length < def.minPlayers) { $('pickNote').textContent = `${def.name} needs at least ${def.minPlayers} players. Add names separated by commas.`; return; }
+    const opts = {};
+    $('gameOpts').querySelectorAll('select').forEach((s) => (opts[s.dataset.key] = s.value));
+    saveJSON('dartcam.players', $('playersInput').value);
+    saveJSON('dartcam.lastGame', pickId);
+    saveJSON('dartcam.opts.' + pickId, opts);
+    $('picker').style.display = 'none';
+    startMatch(pickId, names, opts);
+  }
+  function showRules() {
+    const def = G.gameOf(game);
+    $('rulesTitle').textContent = def.name;
+    $('rulesBody').innerHTML = def.rules.map((r) => `<p>${G.esc(r)}</p>`).join('');
+    $('rules').style.display = 'flex';
   }
 
   // ---------- Fixing a dart by hand ----------
@@ -393,7 +442,7 @@
   function openEditor(i) {
     if (game.winner) return;
     if (i > game.darts.length) i = game.darts.length;
-    if (i === game.darts.length && turnState().locked) return;
+    if (i === game.darts.length && turnInfo().locked) return;
     editIndex = i;
     setMult(game.darts[i] ? Math.max(1, game.darts[i].score.multiplier) : 1);
     $('delBtn').style.display = game.darts[i] ? '' : 'none';
@@ -564,7 +613,11 @@
     nextTurn();
   };
   $('undoBtn').onclick = undo;
-  $('newGameBtn').onclick = newGame;
+  $('newGameBtn').onclick = openPicker;
+  $('startGameBtn').onclick = startPicked;
+  $('pickCancel').onclick = () => ($('picker').style.display = 'none');
+  $('rulesBtn').onclick = showRules;
+  $('rulesClose').onclick = () => ($('rules').style.display = 'none');
   $('debugChk').onchange = draw;
   const sens = $('sens');
   const savedSens = loadJSON('dartcam.sens');
@@ -582,5 +635,6 @@
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 
-  newGame();
+  if (!loadMatch()) game = G.newMatch('x01', ($('playersInput').value || 'Me, Dad').split(',').map((x) => x.trim()).filter(Boolean), {});
+  afterChange();
 })();

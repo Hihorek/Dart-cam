@@ -1,5 +1,5 @@
 // Headless Chrome test: board setup by dragging on a frozen frame, then a camera bump, then three darts.
-// Usage: node cdp_setup.js <video.y4m> <port of a local server serving the app>
+// Usage: node cdp_setup.js <video.y4m> [port of a local server serving the app] [setup points JSON]
 const { spawn } = require('child_process');
 const http = require('http');
 const fs = require('fs');
@@ -24,7 +24,7 @@ const [video, port] = [process.argv[2], process.argv[3] || '8765'];
   await ev(`document.getElementById('startBtn').click(); 1`);
   await sleep(1200);
   const rect = await ev(`(()=>{const r=document.getElementById('overlay').getBoundingClientRect();return {x:r.left,y:r.top,w:r.width,h:r.height}})()`);
-  const targets = [[0.5, 0.08], [0.8, 0.5], [0.49, 0.93], [0.19, 0.49]];
+  const targets = process.argv[4] ? JSON.parse(process.argv[4]) : [[0.5, 0.08], [0.8, 0.5], [0.49, 0.93], [0.19, 0.49]];
   // Press 15px away from each target, then slide 15px so the dot lands on it (dots move with the finger).
   for (const [i, [nx, ny]] of targets.entries()) {
     const tx = rect.x + nx * rect.w, ty = rect.y + ny * rect.h;

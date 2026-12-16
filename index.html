@@ -32,7 +32,6 @@
   button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:10px 14px; font-size:15px; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#06170d; font-weight:600; }
   button:active { opacity:.7; }
-  .players { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:8px; padding:0 12px; }
   .player { background:var(--panel); border:2px solid var(--line); border-radius:12px; padding:10px; }
   .player.active { border-color:var(--accent); }
   .player .name { color:var(--muted); font-size:14px; }
@@ -40,14 +39,37 @@
   .turn { display:flex; gap:8px; padding:12px; align-items:center; }
   .chip { flex:1; text-align:center; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 0; font-size:20px; font-weight:600; min-height:52px; }
   .chip.empty { color:var(--muted); font-weight:400; }
-  .total { font-size:22px; width:64px; text-align:center; font-weight:700; }
+  .total { font-size:18px; min-width:64px; text-align:center; font-weight:700; }
   #message { padding:0 12px 8px; color:var(--warn); min-height:22px; }
   details { padding:0 12px 16px; color:var(--muted); }
   details label { display:block; margin:10px 0; }
   input[type=range] { width:100%; }
   input[type=text] { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; width:100%; font-size:16px; }
-  #modal { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:flex-end; z-index:10; }
-  #modal .sheet { background:var(--bg); width:100%; padding:14px 12px calc(14px + env(safe-area-inset-bottom)); border-radius:16px 16px 0 0; }
+  .modal { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:flex-end; z-index:10; }
+  .modal .sheet { background:var(--bg); width:100%; max-height:92vh; overflow-y:auto; padding:14px 12px calc(14px + env(safe-area-inset-bottom)); border-radius:16px 16px 0 0; }
+  .modal h2 { margin:4px 0 10px; font-size:20px; }
+  .modal label { display:block; margin:10px 0; color:var(--muted); font-size:14px; }
+  select { display:block; width:100%; margin-top:4px; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px; font-size:16px; }
+  .gamelist { display:grid; gap:6px; }
+  .gamelist .game { text-align:left; display:flex; flex-direction:column; gap:2px; }
+  .gamelist .game span { color:var(--muted); font-size:13px; }
+  .gamelist .game.sel { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); }
+  .rules p { margin:8px 0; color:var(--text); font-size:15px; line-height:1.45; }
+  details.rules { color:var(--muted); padding:0; margin:6px 0 10px; }
+  .note { color:var(--warn); font-size:14px; min-height:0; margin:6px 0; }
+  .gamebar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 12px 8px; }
+  .gamebar b { font-size:17px; }
+  .gamebar button { padding:7px 10px; font-size:14px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:8px; padding:0 12px; }
+  .player .sub { color:var(--muted); font-size:13px; margin-top:2px; }
+  .player.out { opacity:.45; }
+  table.cricket { width:calc(100% - 24px); margin:0 12px; border-collapse:collapse; background:var(--panel); border-radius:12px; overflow:hidden; }
+  table.cricket th, table.cricket td { padding:6px 4px; text-align:center; border-bottom:1px solid var(--line); font-size:18px; }
+  table.cricket th { font-size:14px; color:var(--muted); font-weight:600; }
+  table.cricket th.on { color:var(--accent); }
+  table.cricket td.num { color:var(--muted); font-size:15px; text-align:left; padding-left:10px; }
+  table.cricket tr.dead td { opacity:.35; }
+  table.cricket tr.pts td { font-weight:700; }
   .grid { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; margin:10px 0; }
   .grid button { padding:12px 0; }
   .mult { display:flex; gap:6px; }
@@ -81,7 +103,14 @@
   <button id="undoBtn">Undo</button>
 </div>
 
-<div class="players" id="players"></div>
+<div class="gamebar">
+  <b id="gameName"></b>
+  <span>
+    <button id="rulesBtn">How to play</button>
+    <button id="newGameBtn">New game</button>
+  </span>
+</div>
+<div id="players"></div>
 <div class="turn">
   <div class="chip" data-i="0"></div>
   <div class="chip" data-i="1"></div>
@@ -92,23 +121,17 @@
 
 <details>
   <summary>Settings and help</summary>
-  <label>Players (comma separated)
-    <input type="text" id="playersInput" value="Me, Dad">
-  </label>
-  <label>Starting score
-    <input type="text" id="startInput" value="501" inputmode="numeric">
-  </label>
-  <button id="newGameBtn">New game</button>
   <label>Detection sensitivity <span id="sensVal"></span>
     <input type="range" id="sens" min="10" max="60" value="28">
   </label>
   <label><input type="checkbox" id="debugChk"> Show what the camera sees changing</label>
   <p><b>Setup:</b> put the phone on a stand about 1 to 1.5 m from the board, a little to one side or below, so the whole board is in view. Keep it still and keep the board well lit.</p>
   <p><b>Line up the board:</b> tap "Set up board". The picture freezes, so it doesn't matter if the phone wobbles. Place a dot on the outer edge of the double ring in the middle of 20, 6, 3 and 11, using the zoom bubble to get it exact. Then drag any dot until the green lines sit on the wires and press Done. If the phone gets nudged later, the app notices and lines the board up again by itself.</p>
-  <p><b>Playing:</b> throw one dart at a time and step out of view. Each dart is scored about half a second after it lands. After three darts, pull them out and the next player is up. Tap any dart above to fix its score.</p>
+  <p><b>Playing:</b> pick a game with "New game" ("How to play" explains the rules). Throw one dart at a time and step out of view. Each dart is scored about half a second after it lands. After three darts, pull them out and the next player is up. Tap any dart above to fix its score.</p>
+  <p><b>Best results:</b> light the board evenly (a light on each side, or a ring light) so darts don't cast long shadows, and keep the phone at least a little to one side or below the board, not straight in front.</p>
 </details>
 
-<div id="modal">
+<div id="modal" class="modal">
   <div class="sheet">
     <div class="mult">
       <button data-m="1" class="sel">Single</button>
@@ -124,7 +147,33 @@
   </div>
 </div>
 
+<div id="picker" class="modal">
+  <div class="sheet">
+    <h2>New game</h2>
+    <div id="gameList" class="gamelist"></div>
+    <label>Players (separate names with commas)
+      <input type="text" id="playersInput" value="Me, Dad">
+    </label>
+    <div id="gameOpts"></div>
+    <p id="pickNote" class="note"></p>
+    <details class="rules"><summary>How to play</summary><div id="pickRules"></div></details>
+    <div class="mult">
+      <button id="pickCancel">Cancel</button>
+      <button id="startGameBtn" class="primary">Start</button>
+    </div>
+  </div>
+</div>
+
+<div id="rules" class="modal">
+  <div class="sheet">
+    <h2 id="rulesTitle"></h2>
+    <div id="rulesBody" class="rules"></div>
+    <div class="mult"><button id="rulesClose" class="primary">Got it</button></div>
+  </div>
+</div>
+
 <script src="vision.js"></script>
+<script src="games.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
