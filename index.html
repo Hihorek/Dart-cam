@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Dart Cam">
+<meta name="theme-color" content="#111418">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Dart Cam</title>
+<style>
+  :root { --bg:#111418; --panel:#1b2027; --line:#2c333d; --text:#eef1f4; --muted:#93a0ad; --accent:#2fbf71; --warn:#f2b134; --bad:#e5484d; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; background:var(--bg); color:var(--text); font:16px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:10px 14px; }
+  header h1 { font-size:18px; margin:0; }
+  #status { font-size:13px; color:var(--muted); }
+  #status.ok { color:var(--accent); } #status.warn { color:var(--warn); }
+  #stage { position:relative; width:100%; background:#000; }
+  #video { display:block; width:100%; height:auto; }
+  #overlay { position:absolute; inset:0; width:100%; height:100%; touch-action:none; }
+  #debug { position:absolute; right:6px; bottom:6px; width:35%; border:1px solid var(--line); display:none; image-rendering:pixelated; }
+  #prompt { padding:10px 12px; background:var(--panel); border-bottom:1px solid var(--line); font-size:15px; display:none; }
+  #prompt .row { display:flex; gap:8px; margin-top:8px; }
+  #prompt .row button { flex:1; }
+  button:disabled { opacity:.4; }
+  .bar { display:flex; gap:8px; padding:10px 12px; flex-wrap:wrap; }
+  button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:10px 14px; font-size:15px; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#06170d; font-weight:600; }
+  button:active { opacity:.7; }
+  .players { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:8px; padding:0 12px; }
+  .player { background:var(--panel); border:2px solid var(--line); border-radius:12px; padding:10px; }
+  .player.active { border-color:var(--accent); }
+  .player .name { color:var(--muted); font-size:14px; }
+  .player .score { font-size:40px; font-weight:700; }
+  .turn { display:flex; gap:8px; padding:12px; align-items:center; }
+  .chip { flex:1; text-align:center; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 0; font-size:20px; font-weight:600; min-height:52px; }
+  .chip.empty { color:var(--muted); font-weight:400; }
+  .total { font-size:22px; width:64px; text-align:center; font-weight:700; }
+  #message { padding:0 12px 8px; color:var(--warn); min-height:22px; }
+  details { padding:0 12px 16px; color:var(--muted); }
+  details label { display:block; margin:10px 0; }
+  input[type=range] { width:100%; }
+  input[type=text] { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; width:100%; font-size:16px; }
+  #modal { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:flex-end; z-index:10; }
+  #modal .sheet { background:var(--bg); width:100%; padding:14px 12px calc(14px + env(safe-area-inset-bottom)); border-radius:16px 16px 0 0; }
+  .grid { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; margin:10px 0; }
+  .grid button { padding:12px 0; }
+  .mult { display:flex; gap:6px; }
+  .mult button { flex:1; }
+  .mult button.sel { background:var(--accent); color:#06170d; border-color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Dart Cam</h1>
+  <span id="status">Camera off</span>
+</header>
+
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="overlay"></canvas>
+  <canvas id="debug"></canvas>
+</div>
+<div id="prompt">
+  <div id="promptText"></div>
+  <div class="row">
+    <button id="restartBtn">Start over</button>
+    <button id="doneBtn" class="primary" disabled>Done</button>
+  </div>
+</div>
+
+<div class="bar">
+  <button id="startBtn" class="primary">Start camera</button>
+  <button id="calBtn">Set up board</button>
+  <button id="clearBtn">Darts pulled</button>
+  <button id="undoBtn">Undo</button>
+</div>
+
+<div class="players" id="players"></div>
+<div class="turn">
+  <div class="chip" data-i="0"></div>
+  <div class="chip" data-i="1"></div>
+  <div class="chip" data-i="2"></div>
+  <div class="total" id="turnTotal">0</div>
+</div>
+<div id="message"></div>
+
+<details>
+  <summary>Settings and help</summary>
+  <label>Players (comma separated)
+    <input type="text" id="playersInput" value="Me, Dad">
+  </label>
+  <label>Starting score
+    <input type="text" id="startInput" value="501" inputmode="numeric">
+  </label>
+  <button id="newGameBtn">New game</button>
+  <label>Detection sensitivity <span id="sensVal"></span>
+    <input type="range" id="sens" min="10" max="60" value="28">
+  </label>
+  <label><input type="checkbox" id="debugChk"> Show what the camera sees changing</label>
+  <p><b>Setup:</b> put the phone on a stand about 1 to 1.5 m from the board, a little to one side or below, so the whole board is in view. Keep it still and keep the board well lit.</p>
+  <p><b>Line up the board:</b> tap "Set up board". The picture freezes, so it doesn't matter if the phone wobbles. Place a dot on the outer edge of the double ring in the middle of 20, 6, 3 and 11, using the zoom bubble to get it exact. Then drag any dot until the green lines sit on the wires and press Done. If the phone gets nudged later, the app notices and lines the board up again by itself.</p>
+  <p><b>Playing:</b> throw one dart at a time and step out of view. Each dart is scored about half a second after it lands. After three darts, pull them out and the next player is up. Tap any dart above to fix its score.</p>
+</details>
+
+<div id="modal">
+  <div class="sheet">
+    <div class="mult">
+      <button data-m="1" class="sel">Single</button>
+      <button data-m="2">Double</button>
+      <button data-m="3">Treble</button>
+    </div>
+    <div class="grid" id="numGrid"></div>
+    <div class="mult">
+      <button id="missBtn">Miss</button>
+      <button id="delBtn">Remove dart</button>
+      <button id="cancelBtn">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<script src="vision.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
