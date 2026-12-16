@@ -11,9 +11,13 @@ const out = fs.openSync(process.argv[2], 'w');
 fs.writeSync(out, `YUV4MPEG2 W${W} H${H} F${FPS}:1 Ip A1:1 C420jpeg\n`);
 const chroma = Buffer.alloc((W * H) / 2, 128);
 let seed = 1;
+const noiseStd = +(process.env.NOISE || 7);
+let gain = 1;
 const emit = (list, n, hand) => {
   for (let i = 0; i < n; i++) {
-    const g = S.renderFrame(cam, board, list, { seed: seed++ });
+    // Phone-like noise, and exposure that lifts a little while a hand is in view.
+    gain = hand != null ? 1.05 : 1 + (gain - 1) * 0.8;
+    const g = S.renderFrame(cam, board, list, { seed: seed++, noiseStd, gain });
     if (hand != null) for (let y = 150; y < 420; y++) for (let x = hand; x < hand + 160 && x < W; x++) g[y * W + x] = 185;
     fs.writeSync(out, 'FRAME\n'); fs.writeSync(out, g); fs.writeSync(out, chroma);
   }

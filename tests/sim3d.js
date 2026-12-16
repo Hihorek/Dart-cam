@@ -159,7 +159,9 @@ function renderFrame(cam, boardImg, darts, opts = {}) {
     for (let x = 0; x < cam.W; x++) {
       let s = 0;
       for (let dy = 0; dy < ss; dy++) for (let dx = 0; dx < ss; dx++) s += img[(y * ss + dy) * cam.w + x * ss + dx];
-      out[y * cam.W + x] = Math.max(0, Math.min(255, (s / (ss * ss)) * gain + (rnd() - 0.5) * (opts.noise ?? 6)));
+      // Sensor noise: uniform by default, or Gaussian with opts.noiseStd (closer to a real phone).
+      const nz = opts.noiseStd ? opts.noiseStd * Math.sqrt(-2 * Math.log(rnd() + 1e-9)) * Math.cos(2 * Math.PI * rnd()) : (rnd() - 0.5) * (opts.noise ?? 6);
+      out[y * cam.W + x] = Math.max(0, Math.min(255, (s / (ss * ss)) * gain + nz));
     }
   }
   return out;

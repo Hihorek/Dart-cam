@@ -486,16 +486,87 @@
       // Size limits for a dart, relative to how big the board looks.
       this.minDart = Math.max(12, Math.round(count * 0.0008));
       this.maxDart = Math.round(count * 0.12);
+      // 4x4 blocks for movement checks: averaging blocks hides camera noise, which on a
+      // phone easily changes single pixels by 20 grey levels from one frame to the next.
+      this.bw = Math.floor(this.w / 4);
+      this.bh = Math.floor(this.h / 4);
+      this.blockMask = new Uint8Array(this.bw * this.bh);
+      let bc = 0;
+      for (let by = 0; by < this.bh; by++) {
+        for (let bx = 0; bx < this.bw; bx++) {
+          let c = 0;
+          for (let y = by * 4; y < by * 4 + 4; y++) for (let x = bx * 4; x < bx * 4 + 4; x++) c += mask[y * this.w + x];
+          if (c >= 8) { this.blockMask[by * this.bw + bx] = 1; bc++; }
+        }
+      }
+      this.blockCount = bc;
+      this.noise = 4; // estimated camera noise per pixel (standard deviation, grey levels)
+      this.blockNoise = 1.5; // estimated noise of the change in a block's average between frames
       this.reset();
     }
 
     reset() {
       this.prev = null;
+      this.prevBlocks = null;
       this.ref = null;
       this.moving = false;
       this.still = 0;
       this.dartsThisTurn = 0;
       this.lastDiff = null;
+      this.lastAvg = null;
+      this.acc = new Uint16Array(this.w * this.h);
+      this.accN = 0;
+    }
+
+    // Forget the reference picture; a new one is taken once the picture is steady.
+    resetReference() {
+      this.ref = null;
+      this.acc.fill(0);
+      this.accN = 0;
+    }
+
+    blocks(gray) {
+      const out = new Float32Array(this.bw * this.bh);
+      const w = this.w;
+      for (let by = 0; by < this.bh; by++) {
+        for (let bx = 0; bx < this.bw; bx++) {
+          let s = 0;
+          for (let y = by * 4; y < by * 4 + 4; y++) {
+            const r = y * w + bx * 4;
+            s += gray[r] + gray[r + 1] + gray[r + 2] + gray[r + 3];
+          }
+          out[by * this.bw + bx] = s / 16;
+        }
+      }
+      return out;
+    }
+
+    // Update the camera-noise estimate from two frames of a still picture.
+    updateNoise(a, b) {
+      const d = [];
+      const step = Math.max(1, Math.floor(this.maskCount / 3000));
+      for (let i = 0, k = 0; i < a.length; i++) {
+        if (!this.mask[i]) continue;
+        if (k++ % step === 0) d.push(Math.abs(a[i] - b[i]));
+      }
+      if (d.length < 50) return;
+      d.sort((x, y) => x - y);
+      // Median absolute difference of two noisy frames -> noise of one frame.
+      const sigma = (d[d.length >> 1] * 1.4826) / Math.SQRT2;
+      this.noiseSeen = (this.noiseSeen || 0) + 1;
+      // Settle quickly at first, then follow slowly.
+      const k = this.noiseSeen < 5 ? 0.5 : 0.1;
+      this.noise = this.noise * (1 - k) + Math.max(0.5, sigma) * k;
+    }
+
+    // Average of the still frames collected so far.
+    takeAverage() {
+      const n = this.accN || 1;
+      const out = new Uint8Array(this.acc.length);
+      for (let i = 0; i < out.length; i++) out[i] = Math.round(this.acc[i] / n);
+      this.acc.fill(0);
+      this.accN = 0;
+      return out;
     }
 
     // Which way a dart near pixel (x, y) runs on screen, from its flights towards its tip.
@@ -528,7 +599,7 @@
 
     // Call when the board has been cleared by hand.
     clearBoard(gray) {
-      this.ref = gray;
+      this.ref = gray || this.lastAvg || this.prev;
       this.dartsThisTurn = 0;
     }
 
@@ -536,28 +607,92 @@
     //  {type:'dart', tipPx:{x,y}, board:[X,Y], score}
     //  {type:'cleared'} | {type:'blocked'} | {type:'moving'}
     processFrame(gray) {
-      if (!this.ref) {
-        this.ref = gray;
+      const blocks = this.blocks(gray);
+      if (!this.prevBlocks) {
+        this.prevBlocks = blocks;
         this.prev = gray;
         return null;
       }
-      const motion = countDiff(gray, this.prev, this.mask, this.motionThreshold);
+      // Movement: blocks whose average brightness changed by more than camera noise could
+      // explain. The noise of block averages is learned from the frames themselves.
+      const diffs = new Float32Array(this.blockCount);
+      for (let i = 0, k = 0; i < blocks.length; i++) if (this.blockMask[i]) diffs[k++] = Math.abs(blocks[i] - this.prevBlocks[i]);
+      const blockThr = Math.max(3, 4.5 * this.blockNoise);
+      let motion = 0;
+      for (const d of diffs) if (d > blockThr) motion++;
+      // Only learn from frames where most of the board is still (not while a hand passes).
+      if (motion < this.blockCount * 0.2) {
+        const sorted = diffs.slice().sort();
+        const est = Math.max(0.3, sorted[sorted.length >> 1] * 1.4826);
+        this.blockSeen = (this.blockSeen || 0) + 1;
+        const k = this.blockSeen < 5 ? 0.5 : 0.1;
+        this.blockNoise = this.blockNoise * (1 - k) + est * k;
+      }
+      const prev = this.prev;
+      this.prevBlocks = blocks;
       this.prev = gray;
-      const moveLimit = Math.max(6, this.minDart * 0.4);
+      const moveLimit = Math.max(2, Math.round(this.blockCount * 0.0015));
       if (motion > moveLimit) {
         const wasMoving = this.moving;
         this.moving = true;
         this.still = 0;
+        this.acc.fill(0);
+        this.accN = 0;
         return wasMoving ? null : { type: 'moving' };
       }
+      // Still picture: learn the pixel noise and collect frames to average.
+      this.updateNoise(gray, prev);
+      for (let i = 0; i < gray.length; i++) this.acc[i] += gray[i];
+      this.accN++;
       this.still++;
-      if (!this.moving || this.still < this.settleFrames) return null;
+      if (!this.ref) {
+        if (this.accN >= this.settleFrames) this.ref = this.lastAvg = this.takeAverage();
+        return null;
+      }
+      if (!this.moving) {
+        // Nothing happening: now and then soak up slow lighting changes.
+        if (this.accN >= 12) {
+          const avg = this.takeAverage();
+          this.lastAvg = avg;
+          if (countDiff(avg, this.ref, this.mask, this.threshold()) < this.minDart) this.ref = avg;
+        }
+        return null;
+      }
+      if (this.still < this.settleFrames) return null;
       this.moving = false;
-      return this.evaluate(gray);
+      const avg = this.takeAverage();
+      this.lastAvg = avg;
+      return this.evaluate(avg);
+    }
+
+    // Grey-level change that counts as different between two averaged pictures.
+    threshold() {
+      const n = this.settleFrames;
+      return Math.max(this.sensitivity, 4.5 * this.noise * Math.sqrt(2 / n));
+    }
+
+    // Undo an overall brightness change (the camera adjusting its exposure) so it isn't
+    // mistaken for darts.
+    matchBrightness(gray) {
+      const r = [];
+      const step = Math.max(1, Math.floor(this.maskCount / 3000));
+      for (let i = 0, k = 0; i < gray.length; i++) {
+        if (!this.mask[i] || this.ref[i] < 40) continue;
+        if (k++ % step === 0) r.push((gray[i] + 1) / (this.ref[i] + 1));
+      }
+      if (r.length < 50) return gray;
+      r.sort((a, b) => a - b);
+      const ratio = r[r.length >> 1];
+      if (Math.abs(ratio - 1) < 0.01) return gray;
+      const out = new Uint8Array(gray.length);
+      for (let i = 0; i < gray.length; i++) out[i] = Math.min(255, Math.round(gray[i] / ratio));
+      return out;
     }
 
     evaluate(gray) {
-      const { map, count } = diffMap(gray, this.ref, this.mask, this.w, this.h, this.sensitivity);
+      gray = this.matchBrightness(gray);
+      const thr = this.threshold();
+      const { map, count } = diffMap(gray, this.ref, this.mask, this.w, this.h, thr);
       this.lastDiff = map;
       if (count < this.minDart) {
         // Nothing real changed; soak up slow lighting changes.
@@ -574,7 +709,7 @@
         return { type: 'blocked' };
       }
       // How each pixel changed: 0 = not, 1 = darker like a shadow, 2 = like an object.
-      const faintT = this.sensitivity * 0.5;
+      const faintT = Math.max(thr * 0.5, 3 * this.noise * Math.sqrt(2 / this.settleFrames));
       const ref = this.ref;
       const mask = this.mask;
       const kind = (i) => {

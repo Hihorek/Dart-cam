@@ -285,7 +285,7 @@
     if (!moved || r.cost > 18 || r.cost > r.startCost * 0.6) return false;
     offset = { dx: r.dx, dy: r.dy };
     buildDetector();
-    if (detector) { const g = grabRoi(); detector.ref = g; detector.prev = g; }
+    // The new detector takes a fresh reference picture once the view is steady.
     setMessage('The camera moved a little, so I lined the board up again.');
     draw();
     return true;
@@ -297,7 +297,10 @@
     if (!detector || video.readyState < 2) return;
     const gray = grabRoi();
     const ev = detector.processFrame(gray);
-    if ($('debugChk').checked) drawDebug();
+    if ($('debugChk').checked) {
+      drawDebug();
+      $('diag').textContent = `Camera noise ${detector.noise.toFixed(1)} · ${detector.moving ? 'movement' : 'still'} · close-up ${roiCanvas.width}×${roiCanvas.height}`;
+    }
     if (pendingAlign && !detector.moving && detector.still >= detector.settleFrames) {
       pendingAlign = false;
       realign();
@@ -609,7 +612,7 @@
     draw();
   };
   $('clearBtn').onclick = () => {
-    if (detector && detector.prev) detector.clearBoard(detector.prev);
+    if (detector) detector.clearBoard();
     nextTurn();
   };
   $('undoBtn').onclick = undo;
@@ -618,7 +621,7 @@
   $('pickCancel').onclick = () => ($('picker').style.display = 'none');
   $('rulesBtn').onclick = showRules;
   $('rulesClose').onclick = () => ($('rules').style.display = 'none');
-  $('debugChk').onchange = draw;
+  $('debugChk').onchange = () => { $('diag').textContent = ''; draw(); };
   const sens = $('sens');
   const savedSens = loadJSON('dartcam.sens');
   if (savedSens) sens.value = savedSens;
