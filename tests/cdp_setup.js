@@ -43,6 +43,7 @@ const [video, port] = [process.argv[2], process.argv[3] || '8765'];
     log.push(await ev(`[document.getElementById('status').textContent, [...document.querySelectorAll('.chip')].map(c=>c.textContent).join(' '), [...document.querySelectorAll('.player')].map(p=>p.innerText.replace(/\\n/g,':')).join(' | '), document.getElementById('message').textContent].join(' || ')`));
   }
   console.log([...new Set(log)].join('\n'));
+  if (process.env.EVLOG) console.log(JSON.stringify(await ev('window.dartcamLog'), null, 0));
   await shot('/home/user/tests/after.png');
   chrome.kill();
   process.exit(0);

@@ -44,6 +44,9 @@
   #diag { padding:0 12px 8px; color:var(--muted); font-size:12px; }
   details { padding:0 12px 16px; color:var(--muted); }
   details label { display:block; margin:10px 0; }
+  details .small { font-size:13px; }
+  details .row2 { display:flex; gap:8px; flex-wrap:wrap; }
+  [hidden] { display:none !important; }
   input[type=range] { width:100%; }
   input[type=text] { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; width:100%; font-size:16px; }
   .modal { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:flex-end; z-index:10; }
@@ -123,10 +126,17 @@
 
 <details>
   <summary>Settings and help</summary>
-  <label>Detection sensitivity <span id="sensVal"></span>
-    <input type="range" id="sens" min="10" max="60" value="28">
+  <label>Detection sensitivity <span id="sensVal"></span> <small>(higher picks up more; 6 is normal)</small>
+    <input type="range" id="sens" min="1" max="10" step="1" value="6">
   </label>
   <label><input type="checkbox" id="debugChk"> Show what the camera sees changing</label>
+  <p class="small">In that view, yellow is movement right now and red is what changed at the last look at the board. If yellow never goes away while nothing is moving, the light may be flickering.</p>
+  <div class="row2">
+    <button id="clipBtn">Record test clip</button>
+    <button id="clipSendBtn" hidden>Send test clip</button>
+  </div>
+  <p id="clipStatus" class="small"></p>
+  <p class="small">If darts get missed, tap "Record test clip", throw a dart or two and pull them out. It saves 15 seconds of camera video plus what the app saw, so the problem can be tracked down.</p>
   <p><b>Setup:</b> put the phone on a stand about 1 to 1.5 m from the board, a little to one side or below, so the whole board is in view. Keep it still and keep the board well lit.</p>
   <p><b>Line up the board:</b> tap "Set up board". The picture freezes, so it doesn't matter if the phone wobbles. Place a dot on the outer edge of the double ring in the middle of 20, 6, 3 and 11, using the zoom bubble to get it exact. Then drag any dot until the green lines sit on the wires and press Done. If the phone gets nudged later, the app notices and lines the board up again by itself.</p>
   <p><b>Playing:</b> pick a game with "New game" ("How to play" explains the rules). Throw one dart at a time and step out of view. Each dart is scored about half a second after it lands. After three darts, pull them out and the next player is up. Tap any dart above to fix its score.</p>

@@ -37,6 +37,13 @@
   }
   function setMessage(text) { $('message').textContent = text || ''; }
 
+  // Grey-level change counted as different, from the 1-10 sensitivity slider.
+  const SENS_THRESHOLDS = [55, 50, 45, 40, 34, 28, 24, 20, 16, 12];
+  function sensThreshold() {
+    const v = Math.max(1, Math.min(10, Math.round(+$('sens').value || 6)));
+    return SENS_THRESHOLDS[v - 1];
+  }
+
   // ---------- Camera ----------
   async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -257,7 +264,7 @@
       width: roiCanvas.width,
       height: roiCanvas.height,
       homography: H,
-      sensitivity: +$('sens').value,
+      sensitivity: sensThreshold(),
       camera: { f: roi.f * roi.scale, cx: (vw / 2 - roi.x) * roi.scale, cy: (vh / 2 - roi.y) * roi.scale },
     });
     syncDetector();
@@ -292,14 +299,25 @@
   }
 
   // ---------- Detection loop ----------
+  let lastCheck = ''; // what the last look at the board found, for the debug line
+  const eventLog = (window.dartcamLog = []);
   function tick() {
     if (calibrating) return;
     if (!detector || video.readyState < 2) return;
     const gray = grabRoi();
     const ev = detector.processFrame(gray);
+    if (ev && ev.type !== 'moving') lastCheck = ev.type === 'dart' ? 'dart ' + ev.score.label : ev.type;
+    if (ev) {
+      // Recent events, for troubleshooting from the browser console (window.dartcamLog).
+      eventLog.push({ t: Math.round(performance.now()), type: ev.type, label: ev.score && ev.score.label, motion: detector.lastMotion, limit: detector.lastLimit, tone: detector.lastTone });
+      if (eventLog.length > 200) eventLog.shift();
+    }
+    if (rec) logClip(ev);
     if ($('debugChk').checked) {
-      drawDebug();
-      $('diag').textContent = `Camera noise ${detector.noise.toFixed(1)} · ${detector.moving ? 'movement' : 'still'} · close-up ${roiCanvas.width}×${roiCanvas.height}`;
+      drawDebug(gray);
+      const d = detector;
+      $('diag').textContent = `${d.moving ? 'Movement' : 'Still'} · moving patches ${d.lastMotion ?? 0} (counts from ${(d.lastLimit ?? 0) + 1}) · ` +
+        `camera noise ${d.noise.toFixed(1)} · light ×${(d.lastFrameGain ?? 1).toFixed(2)} · last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height}`;
     }
     if (pendingAlign && !detector.moving && detector.still >= detector.settleFrames) {
       pendingAlign = false;
@@ -317,22 +335,137 @@
     } else if (ev.type === 'blocked') {
       // A big change is either someone standing in front or the phone being bumped.
       if (!realign()) setStatus('Something is in front of the board', 'warn');
+    } else if (ev.type === 'rebased') {
+      // The picture stayed very different for a few seconds with nothing moving.
+      if (!realign()) setMessage('The light or the camera changed a lot, so I took a fresh look at the board.');
     }
   }
 
-  function drawDebug() {
-    const map = detector && detector.lastDiff;
-    if (!map) return;
+  // Debug view: the close-up the detector works on, dimmed. Red: what changed at the last
+  // look at the board. Yellow: patches moving right now.
+  function drawDebug(gray) {
+    const d = detector;
+    const w = debugCanvas.width, h = debugCanvas.height;
+    if (!d || !gray || gray.length !== w * h) return;
     const ctx = debugCanvas.getContext('2d');
-    const img = ctx.createImageData(debugCanvas.width, debugCanvas.height);
-    for (let i = 0; i < map.length; i++) {
-      const v = map[i] ? 255 : detector.mask[i] ? 40 : 0;
-      img.data[i * 4] = v;
-      img.data[i * 4 + 1] = map[i] ? 80 : v;
-      img.data[i * 4 + 2] = map[i] ? 80 : v;
-      img.data[i * 4 + 3] = 255;
+    const img = ctx.createImageData(w, h);
+    const px = img.data;
+    const map = d.lastDiff, ch = d.changedBlocks, bw = d.bw;
+    for (let i = 0; i < gray.length; i++) {
+      const v = d.mask[i] ? gray[i] * 0.55 : gray[i] * 0.25;
+      let r = v, g = v, b = v;
+      if (map && map[i]) { r = 255; g = 60; b = 60; }
+      if (ch) {
+        const x = i % w, y = (i / w) | 0;
+        const bx = x >> 2, by = y >> 2;
+        if (bx < bw && by < d.bh && ch[by * bw + bx]) { r = 255; g = 215; b = 0; }
+      }
+      px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b; px[i * 4 + 3] = 255;
     }
     ctx.putImageData(img, 0, 0);
+  }
+
+  // ---------- Test clip (for tracking down detection problems) ----------
+  // Records the camera for a few seconds together with what the detector made of every
+  // frame, and offers both files to share.
+  const CLIP_SECONDS = 15;
+  let rec = null;
+  let clipFiles = null;
+
+  function pickMime() {
+    const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+    for (const t of types) if (MediaRecorder.isTypeSupported(t)) return t;
+    return '';
+  }
+
+  function startClip() {
+    if (!stream) { $('clipStatus').textContent = 'Start the camera first.'; return; }
+    if (!window.MediaRecorder) { $('clipStatus').textContent = 'This browser cannot record video clips.'; return; }
+    const mime = pickMime();
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 6000000 } : { videoBitsPerSecond: 6000000 });
+    } catch (e) {
+      $('clipStatus').textContent = 'Could not start recording (' + e.message + ').';
+      return;
+    }
+    clipFiles = null;
+    $('clipSendBtn').hidden = true;
+    rec = { recorder, chunks: [], log: [], start: performance.now(), mime: recorder.mimeType || mime || 'video/mp4' };
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) rec.chunks.push(e.data); };
+    recorder.onstop = finishClip;
+    recorder.start(1000);
+    rec.timer = setInterval(() => {
+      const left = Math.ceil(CLIP_SECONDS - (performance.now() - rec.start) / 1000);
+      if (left <= 0) stopClip();
+      else $('clipBtn').textContent = `Stop recording (${left} s)`;
+    }, 250);
+    $('clipBtn').textContent = `Stop recording (${CLIP_SECONDS} s)`;
+    $('clipStatus').textContent = 'Recording: throw a dart or two now, then pull them out.';
+  }
+
+  function stopClip() {
+    if (!rec) return;
+    clearInterval(rec.timer);
+    if (rec.recorder.state !== 'inactive') rec.recorder.stop();
+    $('clipBtn').textContent = 'Record test clip';
+  }
+
+  function logClip(ev) {
+    const d = detector;
+    rec.log.push({
+      t: Math.round(performance.now() - rec.start),
+      motion: d.lastMotion, limit: d.lastLimit, lone: d.lastLone,
+      noise: +d.noise.toFixed(2), blockNoise: +d.blockNoise.toFixed(2), light: +(d.lastFrameGain || 1).toFixed(3),
+      moving: d.moving, still: d.still,
+      tone: d.lastTone ? { a: +d.lastTone.a.toFixed(3), b: +d.lastTone.b.toFixed(1), curve: +d.lastTone.curve.toFixed(1), field: +d.lastTone.field.toFixed(3) } : null,
+      event: ev ? ev.type + (ev.score ? ' ' + ev.score.label : '') : null,
+      tip: ev && ev.tipPx ? [Math.round(ev.tipPx.x), Math.round(ev.tipPx.y)] : undefined,
+    });
+  }
+
+  function finishClip() {
+    const r = rec;
+    rec = null;
+    if (!r || !r.chunks.length) { $('clipStatus').textContent = 'The clip came out empty. Please try again.'; return; }
+    const type = r.mime.split(';')[0];
+    const ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    const info = {
+      app: 'Dart Cam', when: new Date().toISOString(), userAgent: navigator.userAgent,
+      video: { w: video.videoWidth, h: video.videoHeight }, proc: { w: proc.width, h: proc.height },
+      setup: cal ? cal.points : null, offset, roi,
+      detector: detector ? { w: detector.w, h: detector.h, threshold: detector.sensitivity, blockCount: detector.blockCount, minDart: detector.minDart, maxDart: detector.maxDart } : null,
+      frames: r.log,
+    };
+    clipFiles = [
+      new File(r.chunks, `dartcam-clip-${stamp}.${ext}`, { type }),
+      new File([JSON.stringify(info)], `dartcam-log-${stamp}.txt`, { type: 'text/plain' }),
+    ];
+    $('clipSendBtn').hidden = false;
+    $('clipStatus').textContent = `Test clip ready (${(clipFiles[0].size / 1e6).toFixed(1)} MB). Tap "Send test clip" to save or share it.`;
+  }
+
+  async function sendClip() {
+    if (!clipFiles) return;
+    try {
+      if (navigator.canShare && navigator.canShare({ files: clipFiles })) {
+        await navigator.share({ files: clipFiles, title: 'Dart Cam test clip' });
+        return;
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+    }
+    // No share sheet: download the files instead.
+    for (const f of clipFiles) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(f);
+      a.download = f.name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+    }
   }
 
   // ---------- Games ----------
@@ -622,15 +755,19 @@
   $('rulesBtn').onclick = showRules;
   $('rulesClose').onclick = () => ($('rules').style.display = 'none');
   $('debugChk').onchange = () => { $('diag').textContent = ''; draw(); };
+  // Sensitivity 1-10, higher picks up smaller changes. (The first versions stored the raw
+  // grey-level threshold, where higher meant less sensitive; that setting is dropped.)
   const sens = $('sens');
-  const savedSens = loadJSON('dartcam.sens');
+  const savedSens = loadJSON('dartcam.sensitivity');
   if (savedSens) sens.value = savedSens;
   $('sensVal').textContent = sens.value;
   sens.oninput = () => {
     $('sensVal').textContent = sens.value;
-    saveJSON('dartcam.sens', +sens.value);
-    if (detector) detector.sensitivity = +sens.value;
+    saveJSON('dartcam.sensitivity', +sens.value);
+    if (detector) detector.sensitivity = sensThreshold();
   };
+  $('clipBtn').onclick = () => (rec ? stopClip() : startClip());
+  $('clipSendBtn').onclick = sendClip;
   const savedPlayers = loadJSON('dartcam.players');
   if (savedPlayers) $('playersInput').value = savedPlayers;
 

@@ -148,6 +148,192 @@
     return { mask, count };
   }
 
+  // Undo a change in the light or the camera's exposure between a reference picture and a
+  // new one, so that it isn't mistaken for darts. Three steps, each robust to the few pixels
+  // that changed for real (darts and their shadows):
+  //  1. a straight-line fit new ≈ a·ref + b (exposure and contrast),
+  //  2. a bend in that line per band of grey levels (bright parts clipping, gamma changes),
+  //  3. a smooth brightness field over the picture (the phone brightening one part of the
+  //     picture more than another, a lamp warming up on one side).
+  // Returns the new picture mapped back to the reference's brightness, or the picture itself
+  // when the change is too small to matter. info describes what was found.
+  function matchTone(gray, ref, mask, w, h, noise) {
+    const info = { a: 1, b: 0, curve: 0, field: 0 };
+    const N = gray.length;
+    const step = N > 200000 ? 3 : 2;
+    const hr = new Float64Array(256), hc = new Float64Array(256);
+    let n = 0;
+    for (let i = 0; i < N; i += step) {
+      if (!mask[i]) continue;
+      hr[ref[i]]++; hc[gray[i]]++; n++;
+    }
+    if (n < 200) return { out: gray, info };
+    const quant = (hist, q) => {
+      let c = 0; const t = q * n;
+      for (let v = 0; v < 256; v++) { c += hist[v]; if (c >= t) return v; }
+      return 255;
+    };
+    // 1. Straight line, started from robust quantiles and refined by least squares on the
+    // pixels that agree with it.
+    const r1 = quant(hr, 0.2), r2 = quant(hr, 0.8), c1 = quant(hc, 0.2), c2 = quant(hc, 0.8);
+    let a = r2 - r1 > 10 ? (c2 - c1) / (r2 - r1) : 1;
+    if (!(a > 0.4 && a < 2.5)) a = 1;
+    let b = (c1 + c2) / 2 - (a * (r1 + r2)) / 2;
+    let tol = Math.max(12, 6 * noise);
+    for (let it = 0; it < 4; it++) {
+      let sx = 0, sy = 0, sxx = 0, sxy = 0, m = 0;
+      for (let i = 0; i < N; i += step) {
+        if (!mask[i]) continue;
+        const x = ref[i], y = gray[i];
+        if (y >= 253 || y <= 2 || x >= 253) continue; // clipped
+        if (Math.abs(y - (a * x + b)) > tol) continue;
+        sx += x; sy += y; sxx += x * x; sxy += x * y; m++;
+      }
+      if (m < 100) break;
+      const det = m * sxx - sx * sx;
+      if (det <= 0) break;
+      const na = (m * sxy - sx * sy) / det;
+      if (!(na > 0.4 && na < 2.5)) break;
+      a = na;
+      b = (sy - a * sx) / m;
+      tol = Math.max(6, 4 * noise);
+    }
+    // 2. What's left over, per band of 16 grey levels in the reference (median, so darts
+    // don't count).
+    const BANDS = 16;
+    const bins = Array.from({ length: BANDS }, () => []);
+    for (let i = 0; i < N; i += step) {
+      if (!mask[i]) continue;
+      bins[ref[i] >> 4].push(gray[i] - (a * ref[i] + b));
+    }
+    const res = new Float64Array(BANDS);
+    const have = new Uint8Array(BANDS);
+    const minBin = Math.max(60, n * 0.004);
+    for (let k = 0; k < BANDS; k++) {
+      const v = bins[k];
+      if (v.length < minBin) continue;
+      v.sort((x, y) => x - y);
+      res[k] = v[v.length >> 1];
+      have[k] = 1;
+    }
+    // Expected new grey level for each reference level, kept rising.
+    const F = new Float64Array(256);
+    const resAt = (r) => {
+      const t = (r - 7.5) / 16;
+      const k0 = Math.floor(t), k1 = k0 + 1;
+      const val = (k) => (k >= 0 && k < BANDS && have[k] ? res[k] : null);
+      // Nearest bands with enough pixels on each side; none means no correction there.
+      let lo = null, hi = null, lk = k0, hk = k1;
+      while (lk >= 0 && (lo = val(lk)) === null) lk--;
+      while (hk < BANDS && (hi = val(hk)) === null) hk++;
+      if (lo === null && hi === null) return 0;
+      if (lo === null) return hk - t > 1.5 ? hi * Math.max(0, 1 - (hk - t - 1.5) / 2) : hi;
+      if (hi === null) return t - lk > 1.5 ? lo * Math.max(0, 1 - (t - lk - 1.5) / 2) : lo;
+      const span = hk - lk;
+      const g = (t - lk) / span;
+      return lo * (1 - g) + hi * g;
+    };
+    let curve = 0;
+    for (let r = 0; r < 256; r++) {
+      F[r] = a * r + b + resAt(r);
+      if (r > 0 && F[r] < F[r - 1] + 0.05) F[r] = F[r - 1] + 0.05;
+    }
+    const lo = quant(hr, 0.01), hi = quant(hr, 0.99);
+    for (let r = lo; r <= hi; r++) curve = Math.max(curve, Math.abs(F[r] - r));
+    info.a = a; info.b = b; info.curve = curve;
+    // New grey level -> reference level.
+    let out = gray;
+    if (curve >= 1.5) {
+      const inv = new Uint8Array(256);
+      let r = 0;
+      for (let v = 0; v < 256; v++) {
+        while (r < 255 && F[r + 1] <= v) r++;
+        // Between F[r] and F[r+1].
+        let x;
+        if (v <= F[0]) x = 0;
+        else if (r >= 255) x = 255;
+        else x = r + (v - F[r]) / Math.max(1e-6, F[r + 1] - F[r]);
+        inv[v] = Math.max(0, Math.min(255, Math.round(x)));
+      }
+      out = new Uint8Array(N);
+      for (let i = 0; i < N; i++) out[i] = inv[gray[i]];
+    }
+    // 3. Smooth brightness field: robust gain per cell of about 120 px, blended between cells.
+    const nx = Math.max(2, Math.round(w / 120)), ny = Math.max(2, Math.round(h / 120));
+    const cw = w / nx, ch = h / ny;
+    const gains = new Float64Array(nx * ny).fill(NaN);
+    const ftol = Math.max(5, 3 * noise);
+    for (let cy = 0; cy < ny; cy++) {
+      for (let cx = 0; cx < nx; cx++) {
+        const x0 = Math.floor(cx * cw), x1 = Math.floor((cx + 1) * cw);
+        const y0 = Math.floor(cy * ch), y1 = Math.floor((cy + 1) * ch);
+        const rs = [];
+        for (let y = y0; y < y1; y += 2) {
+          for (let x = x0; x < x1; x += 2) {
+            const i = y * w + x;
+            if (!mask[i] || ref[i] < 50 || ref[i] > 250 || out[i] > 252) continue;
+            rs.push(out[i] / ref[i]);
+          }
+        }
+        if (rs.length < 150) continue;
+        rs.sort((p, q) => p - q);
+        let g = rs[rs.length >> 1];
+        // Refine on the pixels that agree, so a dart in the cell doesn't pull it.
+        let sxy = 0, sxx = 0;
+        for (let y = y0; y < y1; y += 2) {
+          for (let x = x0; x < x1; x += 2) {
+            const i = y * w + x;
+            if (!mask[i] || ref[i] < 50 || ref[i] > 250 || out[i] > 252) continue;
+            if (Math.abs(out[i] - g * ref[i]) > ftol) continue;
+            sxy += out[i] * ref[i]; sxx += ref[i] * ref[i];
+          }
+        }
+        if (sxx > 0) g = sxy / sxx;
+        gains[cy * nx + cx] = Math.max(0.8, Math.min(1.25, g));
+      }
+    }
+    // Cells without enough board take the average of their neighbours (or no change).
+    for (let pass = 0; pass < 3; pass++) {
+      for (let k = 0; k < gains.length; k++) {
+        if (!Number.isNaN(gains[k])) continue;
+        const cx = k % nx, cy = (k / nx) | 0;
+        let s = 0, c = 0;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const xx = cx + dx, yy = cy + dy;
+          if (xx < 0 || yy < 0 || xx >= nx || yy >= ny) continue;
+          const g = gains[yy * nx + xx];
+          if (!Number.isNaN(g)) { s += g; c++; }
+        }
+        if (c) gains[k] = s / c;
+      }
+    }
+    let field = 0;
+    for (let k = 0; k < gains.length; k++) {
+      if (Number.isNaN(gains[k])) gains[k] = 1;
+      field = Math.max(field, Math.abs(gains[k] - 1));
+    }
+    info.field = field;
+    // Worth it only if it moves a bright pixel by more than a grey level or two.
+    if (field * 200 < 2.5) return { out, info };
+    const res2 = new Uint8Array(N);
+    for (let y = 0; y < h; y++) {
+      let ty = (y + 0.5) / ch - 0.5;
+      ty = Math.max(0, Math.min(ny - 1, ty));
+      const y0 = Math.min(ny - 2, Math.floor(ty)), fy = ty - y0;
+      for (let x = 0; x < w; x++) {
+        let tx = (x + 0.5) / cw - 0.5;
+        tx = Math.max(0, Math.min(nx - 1, tx));
+        const x0 = Math.min(nx - 2, Math.floor(tx)), fx = tx - x0;
+        const g00 = gains[y0 * nx + x0], g10 = gains[y0 * nx + x0 + 1];
+        const g01 = gains[(y0 + 1) * nx + x0], g11 = gains[(y0 + 1) * nx + x0 + 1];
+        const g = (g00 * (1 - fx) + g10 * fx) * (1 - fy) + (g01 * (1 - fx) + g11 * fx) * fy;
+        const i = y * w + x;
+        res2[i] = Math.max(0, Math.min(255, Math.round(out[i] / g)));
+      }
+    }
+    return { out: res2, info };
+  }
+
   function countDiff(a, b, mask, threshold) {
     let c = 0;
     for (let i = 0; i < a.length; i++) {
@@ -516,6 +702,10 @@
       this.lastAvg = null;
       this.acc = new Uint16Array(this.w * this.h);
       this.accN = 0;
+      this.stale = 0;
+      this.runBlocks = null;
+      this.movingFor = 0;
+      this.lateCheck = false;
     }
 
     // Forget the reference picture; a new one is taken once the picture is steady.
@@ -541,13 +731,83 @@
       return out;
     }
 
+    // Brightness change between two frames for every 4x4 block: the median change over
+    // areas of 8x8 blocks, blended smoothly between areas. A dart or a hand covers too
+    // little of an area to upset the median.
+    blockGains(cur, prev, fresh) {
+      const bw = this.bw, bh = this.bh, bm = this.blockMask;
+      const C = 8;
+      const nx = Math.max(1, Math.ceil(bw / C)), ny = Math.max(1, Math.ceil(bh / C));
+      const lists = Array.from({ length: nx * ny }, () => []);
+      const all = [];
+      for (let by = 0; by < bh; by++) {
+        for (let bx = 0; bx < bw; bx++) {
+          const i = by * bw + bx;
+          if (!bm[i] || prev[i] < 30 || cur[i] < 5) continue;
+          const r = cur[i] / prev[i];
+          lists[((by / C) | 0) * nx + ((bx / C) | 0)].push(r);
+          if (((bx + by) & 3) === 0) all.push(r);
+        }
+      }
+      const med = (v) => { v.sort((p, q) => p - q); return v[v.length >> 1]; };
+      const global = all.length >= 20 ? med(all) : 1;
+      const g = new Float64Array(nx * ny).fill(NaN);
+      for (let k = 0; k < g.length; k++) {
+        const v = lists[k];
+        if (v.length >= 16) g[k] = Math.max(global * 0.85, Math.min(global * 1.15, med(v)));
+      }
+      // Areas with too little board borrow from their neighbours.
+      for (let pass = 0; pass < 4; pass++) {
+        let missing = 0;
+        for (let k = 0; k < g.length; k++) {
+          if (!Number.isNaN(g[k])) continue;
+          const cx = k % nx, cy = (k / nx) | 0;
+          let s = 0, c = 0;
+          if (cx > 0 && !Number.isNaN(g[k - 1])) { s += g[k - 1]; c++; }
+          if (cx < nx - 1 && !Number.isNaN(g[k + 1])) { s += g[k + 1]; c++; }
+          if (cy > 0 && !Number.isNaN(g[k - nx])) { s += g[k - nx]; c++; }
+          if (cy < ny - 1 && !Number.isNaN(g[k + nx])) { s += g[k + nx]; c++; }
+          if (c) g[k] = s / c; else missing++;
+        }
+        if (!missing) break;
+      }
+      for (let k = 0; k < g.length; k++) if (Number.isNaN(g[k])) g[k] = global;
+      if (!fresh) this.lastFrameGain = global;
+      const out = fresh ? new Float32Array(bw * bh) : this.gainBuf || (this.gainBuf = new Float32Array(bw * bh));
+      // Blend between area centres, carrying the slope on past the outermost ones.
+      const coord = (b, n) => {
+        if (n === 1) return [0, 0, 0];
+        const t = (b + 0.5) / C - 0.5;
+        const i0 = Math.max(0, Math.min(n - 2, Math.floor(t)));
+        return [i0, i0 + 1, Math.max(-1, Math.min(2, t - i0))];
+      };
+      for (let by = 0; by < bh; by++) {
+        const [y0, y1, fy] = coord(by, ny);
+        for (let bx = 0; bx < bw; bx++) {
+          const [x0, x1, fx] = coord(bx, nx);
+          const v = (g[y0 * nx + x0] * (1 - fx) + g[y0 * nx + x1] * fx) * (1 - fy) +
+            (g[y1 * nx + x0] * (1 - fx) + g[y1 * nx + x1] * fx) * fy;
+          out[by * bw + bx] = Math.max(global * 0.8, Math.min(global * 1.2, v));
+        }
+      }
+      return out;
+    }
+
     // Update the camera-noise estimate from two frames of a still picture.
-    updateNoise(a, b) {
+    // gainB: brightness change per 4x4 block between the frames (see blockGains), or none.
+    updateNoise(a, b, gainB) {
       const d = [];
       const step = Math.max(1, Math.floor(this.maskCount / 3000));
+      const w = this.w, bw = this.bw, bh = this.bh;
       for (let i = 0, k = 0; i < a.length; i++) {
         if (!this.mask[i]) continue;
-        if (k++ % step === 0) d.push(Math.abs(a[i] - b[i]));
+        if (k++ % step !== 0) continue;
+        let g = 1;
+        if (gainB) {
+          const bx = Math.min(bw - 1, (i % w) >> 2), by = Math.min(bh - 1, ((i / w) | 0) >> 2);
+          g = gainB[by * bw + bx];
+        }
+        d.push(Math.abs(a[i] - g * b[i]));
       }
       if (d.length < 50) return;
       d.sort((x, y) => x - y);
@@ -603,66 +863,168 @@
       this.dartsThisTurn = 0;
     }
 
+    // Blocks that changed between two block pictures, after taking out any change in
+    // brightness (per area, see blockGains). Counts only changed blocks next to another
+    // changed block: a dart or a hand changes a patch of blocks, camera noise changes single
+    // blocks here and there. Spots that keep flickering on their own are left out.
+    blockMotion(cur, prev, gains, changed) {
+      const bw = this.bw, bh = this.bh, bm = this.blockMask, chronic = this.chronic;
+      changed.fill(0);
+      const diffs = new Float32Array(this.blockCount);
+      const blockThr = Math.max(3, 4.5 * this.blockNoise);
+      for (let i = 0, k = 0; i < cur.length; i++) {
+        if (!bm[i]) continue;
+        const pv = gains[i] * prev[i];
+        const d = Math.abs(cur[i] - pv);
+        diffs[k++] = d;
+        // Darts change a block by far more than 5% of its brightness; flicker left over
+        // after the correction doesn't.
+        if (d > blockThr && d > 0.05 * pv) changed[i] = 1;
+      }
+      let motion = 0, lone = 0;
+      for (let by = 0; by < bh; by++) {
+        for (let bx = 0; bx < bw; bx++) {
+          const i = by * bw + bx;
+          if (!changed[i] || chronic[i] > 0.35) continue;
+          let nb = 0;
+          for (let dy = -1; dy <= 1 && !nb; dy++) {
+            const yy = by + dy;
+            if (yy < 0 || yy >= bh) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const xx = bx + dx;
+              if ((dx || dy) && xx >= 0 && xx < bw && changed[yy * bw + xx]) { nb = 1; break; }
+            }
+          }
+          if (nb) motion++; else lone++;
+        }
+      }
+      return { motion, lone, diffs };
+    }
+
     // Returns an event or null:
     //  {type:'dart', tipPx:{x,y}, board:[X,Y], score}
-    //  {type:'cleared'} | {type:'blocked'} | {type:'moving'}
+    //  {type:'cleared'} | {type:'blocked'} | {type:'moving'} | {type:'rebased'}
     processFrame(gray) {
       const blocks = this.blocks(gray);
       if (!this.prevBlocks) {
         this.prevBlocks = blocks;
         this.prev = gray;
+        this.chronic = new Float32Array(this.bw * this.bh);
+        this.changedBlocks = new Uint8Array(this.bw * this.bh);
+        this.driftChanged = new Uint8Array(this.bw * this.bh);
         return null;
       }
-      // Movement: blocks whose average brightness changed by more than camera noise could
-      // explain. The noise of block averages is learned from the frames themselves.
-      const diffs = new Float32Array(this.blockCount);
-      for (let i = 0, k = 0; i < blocks.length; i++) if (this.blockMask[i]) diffs[k++] = Math.abs(blocks[i] - this.prevBlocks[i]);
-      const blockThr = Math.max(3, 4.5 * this.blockNoise);
-      let motion = 0;
-      for (const d of diffs) if (d > blockThr) motion++;
-      // Only learn from frames where most of the board is still (not while a hand passes).
+      // 1. Movement since the last frame. Brightness changes (mains-light flicker, light
+      // bands rolling down the picture, the camera adjusting its exposure) are measured per
+      // area and taken out first; otherwise a flickering light makes the whole board look
+      // like it is moving all the time.
+      const gainB = this.blockGains(blocks, this.prevBlocks);
+      const m = this.blockMotion(blocks, this.prevBlocks, gainB, this.changedBlocks);
+      let motion = m.motion;
+      const quiet = motion < this.blockCount * 0.02;
+      // Learn the noise of block averages, only from frames where most of the board is still.
       if (motion < this.blockCount * 0.2) {
-        const sorted = diffs.slice().sort();
+        const sorted = m.diffs.slice().sort();
         const est = Math.max(0.3, sorted[sorted.length >> 1] * 1.4826);
         this.blockSeen = (this.blockSeen || 0) + 1;
         const k = this.blockSeen < 5 ? 0.5 : 0.1;
         this.blockNoise = this.blockNoise * (1 - k) + est * k;
       }
+      // Remember spots that keep changing on their own (a screen, a flickering reflection).
+      if (quiet) {
+        const ch = this.changedBlocks, cr = this.chronic;
+        for (let i = 0; i < cr.length; i++) cr[i] = cr[i] * 0.92 + (ch[i] ? 0.08 : 0);
+      }
       const prev = this.prev;
       this.prevBlocks = blocks;
       this.prev = gray;
-      const moveLimit = Math.max(2, Math.round(this.blockCount * 0.0015));
-      if (motion > moveLimit) {
+      // 2. Movement since this still spell began: catches changes too slow or too small to
+      // see from one frame to the next, so an average never mixes before and after a dart.
+      if (this.runBlocks) {
+        const g2 = this.blockGains(blocks, this.runBlocks, true);
+        motion = Math.max(motion, this.blockMotion(blocks, this.runBlocks, g2, this.driftChanged).motion);
+      }
+      let limit = Math.max(2, Math.round(this.blockCount * 0.0015));
+      // Safety valve: if the picture hasn't settled for 3 seconds and every frame shows only
+      // a little movement (no person-sized changes), treat that much as normal for now.
+      this.recent = this.recent || [];
+      this.recent.push(motion);
+      if (this.recent.length > 30) this.recent.shift();
+      if (this.moving && this.movingFor >= 30 && this.recent.length >= 30) {
+        const sorted = this.recent.slice().sort((x, y) => x - y);
+        const typical = sorted[Math.floor(sorted.length * 0.6)];
+        if (typical < this.blockCount * 0.02) limit = Math.max(limit, Math.round(typical * 1.5));
+      }
+      this.lastLimit = limit;
+      this.lastLone = m.lone;
+      this.lastMotion = motion;
+      if (motion > limit) {
         const wasMoving = this.moving;
         this.moving = true;
+        this.movingFor = (this.movingFor || 0) + 1;
         this.still = 0;
+        this.runBlocks = null;
         this.acc.fill(0);
         this.accN = 0;
         return wasMoving ? null : { type: 'moving' };
       }
       // Still picture: learn the pixel noise and collect frames to average.
-      this.updateNoise(gray, prev);
+      if (!this.runBlocks) this.runBlocks = blocks;
+      this.updateNoise(gray, prev, gainB);
       for (let i = 0; i < gray.length; i++) this.acc[i] += gray[i];
       this.accN++;
       this.still++;
       if (!this.ref) {
-        if (this.accN >= this.settleFrames) this.ref = this.lastAvg = this.takeAverage();
+        if (this.accN >= this.settleFrames) {
+          this.ref = this.lastAvg = this.takeAverage();
+          this.moving = false;
+          this.movingFor = 0;
+          this.runBlocks = null;
+        }
         return null;
       }
       if (!this.moving) {
-        // Nothing happening: now and then soak up slow lighting changes.
-        if (this.accN >= 12) {
+        // Nothing moving. Every second or so compare with the reference anyway: soak up slow
+        // lighting changes, and catch anything that changed without us seeing it move.
+        if (this.accN >= 10) {
           const avg = this.takeAverage();
           this.lastAvg = avg;
-          if (countDiff(avg, this.ref, this.mask, this.threshold()) < this.minDart) this.ref = avg;
+          this.runBlocks = null;
+          const n = countDiff(this.matchBrightness(avg), this.ref, this.mask, this.threshold());
+          if (n < this.minDart) {
+            // The reference follows the camera's current brightness.
+            this.ref = avg;
+            return null;
+          }
+          // Something is different: look again with a fresh average.
+          this.moving = true;
+          this.movingFor = 0;
+          this.still = 0;
+          this.lateCheck = true;
         }
         return null;
       }
       if (this.still < this.settleFrames) return null;
       this.moving = false;
+      this.movingFor = 0;
+      this.runBlocks = null;
+      const late = this.lateCheck;
+      this.lateCheck = false;
       const avg = this.takeAverage();
       this.lastAvg = avg;
-      return this.evaluate(avg);
+      const ev = this.evaluate(avg);
+      if (ev && ev.type === 'blocked') {
+        // Very different with nothing moving, three looks in a row (about four seconds):
+        // not a person (people move), so the light or the camera changed. Start again from
+        // what we see now.
+        this.stale = late ? (this.stale || 0) + 1 : 0;
+        if (this.stale >= 3) {
+          this.ref = avg;
+          this.stale = 0;
+          return { type: 'rebased' };
+        }
+      } else this.stale = 0;
+      return ev;
     }
 
     // Grey-level change that counts as different between two averaged pictures.
@@ -671,37 +1033,29 @@
       return Math.max(this.sensitivity, 4.5 * this.noise * Math.sqrt(2 / n));
     }
 
-    // Undo an overall brightness change (the camera adjusting its exposure) so it isn't
-    // mistaken for darts.
+    // Map a new picture back to the reference picture's brightness (see matchTone).
     matchBrightness(gray) {
-      const r = [];
-      const step = Math.max(1, Math.floor(this.maskCount / 3000));
-      for (let i = 0, k = 0; i < gray.length; i++) {
-        if (!this.mask[i] || this.ref[i] < 40) continue;
-        if (k++ % step === 0) r.push((gray[i] + 1) / (this.ref[i] + 1));
-      }
-      if (r.length < 50) return gray;
-      r.sort((a, b) => a - b);
-      const ratio = r[r.length >> 1];
-      if (Math.abs(ratio - 1) < 0.01) return gray;
-      const out = new Uint8Array(gray.length);
-      for (let i = 0; i < gray.length; i++) out[i] = Math.min(255, Math.round(gray[i] / ratio));
+      if (!this.ref) return gray;
+      const { out, info } = matchTone(gray, this.ref, this.mask, this.w, this.h, this.noise);
+      this.lastTone = info;
       return out;
     }
 
-    evaluate(gray) {
-      gray = this.matchBrightness(gray);
+    // raw: a settled (averaged) picture. It is compared after undoing any change in the
+    // light; whenever it becomes the new reference, it is kept as the camera sees it now.
+    evaluate(raw) {
+      const gray = this.matchBrightness(raw);
       const thr = this.threshold();
       const { map, count } = diffMap(gray, this.ref, this.mask, this.w, this.h, thr);
       this.lastDiff = map;
       if (count < this.minDart) {
         // Nothing real changed; soak up slow lighting changes.
-        this.ref = gray;
+        this.ref = raw;
         return null;
       }
       if (this.dartsThisTurn >= 3) {
         // After three darts the next settled change is the darts being pulled out.
-        this.clearBoard(gray);
+        this.clearBoard(raw);
         return { type: 'cleared' };
       }
       if (count > this.maxDart) {
@@ -726,7 +1080,7 @@
       let blob = largestBlob(obj, this.w, this.h);
       if (blob.length < this.minDart * 0.5) blob = largestBlob(map, this.w, this.h);
       if (blob.length < this.minDart * 0.5) {
-        this.ref = gray;
+        this.ref = raw;
         return null;
       }
       // Pixels per mm near the dart, to size the search for the faint steel point.
@@ -739,7 +1093,7 @@
       const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirection(x, y), kind, pxPerMm, this.dartLengthPx(comp));
       const board = applyHomography(this.H, tip.x, tip.y);
       const score = scoreAt(board[0], board[1]);
-      this.ref = gray;
+      this.ref = raw;
       this.dartsThisTurn++;
       return { type: 'dart', tipPx: { x: tip.x, y: tip.y }, board, score, blobSize: blob.length };
     }
@@ -749,7 +1103,7 @@
     RING, SEGMENTS, CAL_NUMBERS, CAL_BOARD_POINTS,
     computeHomography, applyHomography, invert3,
     scoreAt, throwLabel,
-    toGray, buildBoardMask, diffMap, largestBlob, findTipGeom, estimateShift,
+    toGray, buildBoardMask, diffMap, matchTone, largestBlob, findTipGeom, estimateShift,
     estimateFocal, boardNormalVanishing, cameraFromHomography,
     DartDetector,
   };

@@ -11,4 +11,8 @@ Open it at https://hihorek.github.io/Dart-cam/ in Safari, then use Share > Add t
 - `vision.js`: board maths, dart detection (finds where the dart enters the board using the camera geometry) and camera-shift correction (no DOM, testable in Node)
 - `games.js`: the games (301/501/701, Cricket, Around the Clock, Shanghai, Killer, Bob's 27, High Score), their rules text and scoring
 - `sw.js`: offline cache
-- `tests/`: `node tests/test_vision.js`, `test_shift.js`, `test_games.js` and `test_pipeline.js [noise]` (whole frame sequences with phone-like noise and exposure changes) for the maths and rules. `eval_tip.js` measures tip accuracy on 3D-rendered darts (`sim3d.js`). `gen_sim_y4m.js` + `cdp_setup.js` run the app in headless Chrome against a fake camera video; `cdp_ui.js` checks the game picker.
+- `tests/`: `node tests/test_vision.js`, `test_shift.js`, `test_games.js` and `test_pipeline.js [noise]` (whole frame sequences with phone-like noise and exposure changes; env `FLICKER`, `FLICKER_MODE=alt`, `BANDS`, `GAMMA`, `CLIP`, `FIELD`, `LIFT`, `SPOT`, `POS`, `FULLW` add light flicker, rolling light bands, tone and exposure changes, a constantly flickering spot, other camera positions) for the maths and rules. `eval_tip.js` measures tip accuracy on 3D-rendered darts (`sim3d.js`). `gen_sim_y4m.js` (env `NOISE`, `FLICKER`, `BANDS`) + `cdp_setup.js` run the app in headless Chrome against a fake camera video; `cdp_ui.js` checks the game picker.
+
+## Troubleshooting
+
+In Settings, "Show what the camera sees changing" shows the close-up the detector works on (yellow: moving now, red: what changed at the last look) and a line of numbers. "Record test clip" saves 15 seconds of camera video plus a log of what the detector made of each frame (`dartcam-log-*.txt`, JSON), for replaying real camera footage through `vision.js`.
