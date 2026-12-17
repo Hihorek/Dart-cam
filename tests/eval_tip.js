@@ -4,17 +4,20 @@
 const V = require('../vision.js');
 const S = require('./sim3d.js');
 const N = +(process.argv[2] || 40);
-const cams = [
+// CAMS='[[x,y,z],...]' tries other camera positions; FRONT=1 adds phones straight in front.
+const cams = process.env.CAMS ? JSON.parse(process.env.CAMS).map((pos) => ({ name: pos.join(','), pos })) : [
   { name: 'below right', pos: [300, -500, 1300] },
   { name: 'below centre', pos: [0, -700, 1200] },
   { name: 'left side', pos: [-700, -150, 1100] },
   { name: 'near front', pos: [80, -120, 1500] },
-];
+].concat(process.env.FRONT ? [{ name: 'front low', pos: [0, -150, 1000] }, { name: 'front level', pos: [40, 20, 1200] }] : []);
+// DROOP=lo,hi: how far the back of the dart drops (negative: flights higher than the point).
+const [DLO, DHI] = (process.env.DROOP || '4,22').split(',').map(Number);
 let seed = 11;
 const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
 const randDart = () => {
   const r = 170 * Math.sqrt(rnd()), a = rnd() * Math.PI * 2;
-  return { x: r * Math.cos(a), y: r * Math.sin(a), droop: 4 + rnd() * 18, yaw: (rnd() - 0.5) * 12, spin: rnd() * 3 };
+  return { x: r * Math.cos(a), y: r * Math.sin(a), droop: DLO + rnd() * (DHI - DLO), yaw: (rnd() - 0.5) * 12, spin: rnd() * 3 };
 };
 let all = [], allOk = 0, allN = 0, k0 = 0;
 const MODE = process.argv[3] || 'roi';

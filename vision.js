@@ -460,9 +460,11 @@
     mx /= n; my /= n;
     // Expected direction from the flights towards the tip. `vp` is either a function giving it
     // for a pixel, or the vanishing point of lines straight out of the board.
-    let vx, vy;
+    let vx, vy, dirs = null, dw = null;
     if (typeof vp === 'function') {
-      [vx, vy] = vp(mx, my);
+      const r = vp(mx, my);
+      // Either one direction, or {main, dirs}: the likeliest one and all plausible ones.
+      if (r && r.dirs) { dirs = r.dirs; dw = r.weights; [vx, vy] = r.main; } else [vx, vy] = r;
     } else if (Math.abs(vp[2]) > 1e-9) {
       vx = vp[0] / vp[2] - mx; vy = vp[1] / vp[2] - my;
     } else {
@@ -487,112 +489,201 @@
     // Point the axis towards the vanishing point (towards the tip).
     if (ax * vx + ay * vy < 0) { ax = -ax; ay = -ay; }
     const elongation = l1 / Math.max(l2, 1e-6);
-    const cosA = ax * vx + ay * vy;
-    if (elongation < 2.5 || cosA < Math.cos((35 * Math.PI) / 180)) { ax = vx; ay = vy; }
 
-    // Spread along the axis; the tip end is the far end in the axis direction.
-    let tmax = -Infinity, tmin = Infinity;
-    const ts = new Float32Array(n), ps = new Float32Array(n);
-    for (let k = 0; k < n; k++) {
-      const i = blob[k];
-      const dx = (i % w) - mx, dy = ((i / w) | 0) - my;
-      ts[k] = dx * ax + dy * ay;
-      ps[k] = -dx * ay + dy * ax;
-      if (ts[k] > tmax) tmax = ts[k];
-      if (ts[k] < tmin) tmin = ts[k];
-    }
-    // Centre line near the tip: median sideways offset of the front 20% of the blob.
-    const front = [];
-    const cut = tmax - (tmax - tmin) * 0.2;
-    for (let k = 0; k < n; k++) if (ts[k] >= cut) front.push(ps[k]);
-    front.sort((a, b) => a - b);
-    const pc = front.length ? front[front.length >> 1] : 0;
-    let tx = mx + ax * tmax - ay * pc, ty = my + ay * tmax + ax * pc;
+    // Where the blob ends in direction (ux, uy), on its centre line there, and how wide its
+    // two ends are (> 0: the back end is wider than the front end).
+    const frontOf = (ux, uy) => {
+      let t0 = Infinity, t1 = -Infinity;
+      const t = new Float32Array(n), p = new Float32Array(n);
+      for (let k = 0; k < n; k++) {
+        const i = blob[k], dx = (i % w) - mx, dy = ((i / w) | 0) - my;
+        t[k] = dx * ux + dy * uy; p[k] = -dx * uy + dy * ux;
+        if (t[k] < t0) t0 = t[k];
+        if (t[k] > t1) t1 = t[k];
+      }
+      // Centre line near the tip: median sideways offset of the front 20% of the blob.
+      const fr = [], f3 = [], b3 = [];
+      for (let k = 0; k < n; k++) {
+        if (t[k] >= t1 - (t1 - t0) * 0.2) fr.push(p[k]);
+        if (t[k] >= t1 - (t1 - t0) * 0.3) f3.push(p[k]); else if (t[k] <= t0 + (t1 - t0) * 0.3) b3.push(p[k]);
+      }
+      fr.sort((a, b) => a - b);
+      let pc = fr.length ? fr[fr.length >> 1] : 0, tf = t1;
+      {
+        // The very front can be a mess where the point meets its own shadow (blurred shadow
+        // edges look like objects). Find the dart's centre line a little further back, where
+        // it is a single line, and take the furthest blob pixel close to that line.
+        const mid = [];
+        for (let k = 0; k < n; k++) if (t[k] <= t1 - (t1 - t0) * 0.1 && t[k] >= t1 - (t1 - t0) * 0.4) mid.push(p[k]);
+        if (mid.length >= 3) {
+          mid.sort((a, b) => a - b);
+          const pm = mid[mid.length >> 1], lane = Math.max(3, 4 * pxPerMm);
+          tf = -Infinity;
+          for (let k = 0; k < n; k++) if (Math.abs(p[k] - pm) <= lane && t[k] > tf) { tf = t[k]; pc = p[k]; }
+        }
+      }
+      const spread = (v) => { if (v.length < 3) return 0; v.sort((x, y) => x - y); return v[Math.floor(v.length * 0.9)] - v[Math.floor(v.length * 0.1)]; };
+      return { x: mx + ux * tf - uy * pc, y: my + uy * tf + ux * pc, t0, t1, shape: Math.log((spread(b3) + 1.5) / (spread(f3) + 1.5)) };
+    };
 
     // Follow the dart forward past the blob. `faint` is a function giving how a pixel changed
     // (0 none, 1 shadow-like, 2 object-like): a grey barrel on a white segment looks like a
     // shadow, so we walk through both, but we end on the last object-like pixel, because the
     // steel point shows as object-like and a shadow beyond the tip does not.
-    if (faint) {
-      // The whole dart can't be longer on screen than maxWalk, measured from the flights' end.
-      // maxWalk is a number, or a function giving the longest a dart with its tip at a pixel
-      // can look (checked as we go, since that depends on where the tip is).
-      const lenAt = typeof maxWalk === 'function' ? maxWalk : null;
-      const maxExt = lenAt ? 90 * pxPerMm : Math.max(3, Math.min(90 * pxPerMm, maxWalk - (tmax - tmin)));
-      const backX = mx + ax * tmin, backY = my + ay * tmin;
-      // A light-coloured shaft can be invisible against a light segment, so allow short gaps.
-      const maxGap = Math.max(2, Math.round(GAP_MM * pxPerMm));
-      // Walk forward one pixel at a time from (sx, sy) in direction (dx, dy), letting the path
-      // bend slightly to stay on the dart (the fitted axis is rarely exactly on the thin point).
-      const walk = (sx, sy, dx, dy) => {
-        let px = sx, py = sy, off = 0, gap = 0, run = 0;
-        let solid = null, any = null, solidAt = 0;
-        for (let s = 1; s <= maxExt; s++) {
-          let bestK = 0, bestO = 0;
-          for (const o of [0, -1, 1, -2, 2]) {
+    // The whole dart can't be longer on screen than maxWalk, measured from the flights' end.
+    // maxWalk is a number, or a function giving the longest a dart with its tip at a pixel
+    // can look (checked as we go, since that depends on where the tip is).
+    const lenAt = typeof maxWalk === 'function' ? maxWalk : null;
+    // A light-coloured shaft can be invisible against a light segment, so allow short gaps.
+    const maxGap = Math.max(2, Math.round(GAP_MM * pxPerMm));
+    // Walk forward one pixel at a time from (sx, sy) in direction (dx, dy), letting the path
+    // bend slightly to stay on the dart (the fitted axis is rarely exactly on the thin point).
+    const walk = (sx, sy, dx, dy, backX, backY, maxExt, inside) => {
+      let px = sx, py = sy, off = 0, gap = 0, run = 0;
+      let solid = null, any = null, solidAt = 0;
+      for (let s = 1; s <= maxExt; s++) {
+        let bestK = 0, bestO = 0;
+        // The point carries straight on from the barrel: allow only a gentle bend, so the walk
+        // can't turn off along the point's own shadow where the two meet.
+        const bend = 1.5 + 0.12 * s;
+        for (const o of [0, -1, 1, -2, 2]) {
+          const lo = off + o * 0.5;
+          if (Math.abs(lo) > bend) continue;
+          const x = Math.round(px + dx - dy * lo), y = Math.round(py + dy + dx * lo);
+          if (x < 0 || x >= w || y < 0 || y >= h) continue;
+          const k = +faint(y * w + x);
+          if (k > bestK) { bestK = k; bestO = lo; }
+        }
+        if (!bestK) {
+          // Lost it: the thin point may sit a little to one side of where the wide barrel
+          // (and its shadow) led us. Look a bit further sideways, for object-like pixels only.
+          for (const o of [-3, 3, -4, 4, -5, 5, -6, 6]) {
             const lo = off + o * 0.5;
+            if (Math.abs(lo) > bend + 1.5) continue;
             const x = Math.round(px + dx - dy * lo), y = Math.round(py + dy + dx * lo);
             if (x < 0 || x >= w || y < 0 || y >= h) continue;
-            const k = +faint(y * w + x);
-            if (k > bestK) { bestK = k; bestO = lo; }
-          }
-          if (!bestK) {
-            // Lost it: the thin point may sit a little to one side of where the wide barrel
-            // (and its shadow) led us. Look a bit further sideways, for object-like pixels only.
-            for (const o of [-3, 3, -4, 4, -5, 5, -6, 6]) {
-              const lo = off + o * 0.5;
-              const x = Math.round(px + dx - dy * lo), y = Math.round(py + dy + dx * lo);
-              if (x < 0 || x >= w || y < 0 || y >= h) continue;
-              if (+faint(y * w + x) === 2) { bestK = 2; bestO = lo; break; }
-            }
-          }
-          px += dx; py += dy;
-          if (lenAt && Math.hypot(px - backX, py - backY) > lenAt(px, py)) break;
-          if (bestK) {
-            off = bestO;
-            gap = 0;
-            const pos = [px - dy * off, py + dx * off];
-            any = pos;
-            // The steel point shows as an unbroken line of object-like pixels; the edge of a
-            // shadow beyond the tip only has scattered ones. So only a run counts.
-            // A slightly-darker pixel right next to a shadow is the shadow's soft edge.
-            let solidHere = bestK === 2;
-            if (solidHere && faint.weak) {
-              const cx = Math.round(px - dy * bestO), cy = Math.round(py + dx * bestO);
-              const ci = cy * w + cx;
-              if (faint.weak(ci)) {
-                for (const o of [-2, -1, 1, 2]) {
-                  const x = Math.round(cx - dy * o), y = Math.round(cy + dx * o);
-                  if (x >= 0 && x < w && y >= 0 && y < h && +faint(y * w + x) === 1) { solidHere = false; break; }
-                }
-              }
-            }
-            run = solidHere ? run + 1 : 0;
-            if (run >= SOLID_RUN) { solid = pos; solidAt = s; }
-          } else {
-            run = 0;
-            if (++gap > maxGap) break;
+            if (+faint(y * w + x) === 2) { bestK = 2; bestO = lo; break; }
           }
         }
-        return { solid, any, solidAt };
-      };
-      // The blob's axis can be off by several degrees (the flights pull it), so also try
-      // directions around it and keep the one that follows the dart furthest.
+        px += dx; py += dy;
+        if (lenAt && Math.hypot(px - backX, py - backY) > lenAt(px, py)) break;
+        if (inside) {
+          // Still crossing the blob itself (the flights): nothing counts yet.
+          const xi = Math.round(px), yi = Math.round(py);
+          if (xi >= 0 && xi < w && yi >= 0 && yi < h && inside[yi * w + xi]) { off = 0; gap = 0; run = 0; continue; }
+        }
+        if (bestK) {
+          off = bestO;
+          gap = 0;
+          const pos = [px - dy * off, py + dx * off];
+          any = pos;
+          // The steel point shows as an unbroken line of object-like pixels; the edge of a
+          // shadow beyond the tip only has scattered ones. So only a run counts.
+          // A slightly-darker pixel right next to a shadow is the shadow's soft edge.
+          let solidHere = bestK === 2;
+          if (solidHere && faint.weak) {
+            const cx = Math.round(px - dy * bestO), cy = Math.round(py + dx * bestO);
+            const ci = cy * w + cx;
+            if (faint.weak(ci)) {
+              for (const o of [-2, -1, 1, 2]) {
+                const x = Math.round(cx - dy * o), y = Math.round(cy + dx * o);
+                if (x >= 0 && x < w && y >= 0 && y < h && +faint(y * w + x) === 1) { solidHere = false; break; }
+              }
+            }
+          }
+          run = solidHere ? run + 1 : 0;
+          if (run >= SOLID_RUN) { solid = pos; solidAt = s; }
+        } else {
+          run = 0;
+          if (++gap > maxGap) break;
+        }
+      }
+      return { solid, any, solidAt };
+    };
+    // From the blob's end in direction (ux, uy), follow the dart as far as it goes. The blob's
+    // axis can be off by several degrees (the flights pull it), so also try directions around
+    // it and keep the one that follows the dart furthest.
+    let inBlob = null;
+    const follow = (ux, uy, fromCentre) => {
+      const f = frontOf(ux, uy);
+      const res = { x: f.x, y: f.y, shape: f.shape, ext: 0, dir: [ux, uy] };
+      if (!faint) return res;
+      const backX = mx + ux * f.t0, backY = my + uy * f.t0;
+      if (fromCentre && !inBlob) { inBlob = new Uint8Array(w * h); for (const i of blob) inBlob[i] = 1; }
+      const sx = fromCentre ? mx : f.x, sy = fromCentre ? my : f.y;
+      const maxExt = lenAt ? 90 * pxPerMm : Math.max(3, Math.min(90 * pxPerMm, maxWalk - (f.t1 - f.t0)));
       let best = null, bestScore = -Infinity;
       for (let deg = 0; deg <= FAN_DEG; deg += 2) {
         for (const sg of deg ? [1, -1] : [1]) {
           const a = (sg * deg * Math.PI) / 180;
-          const dx = ax * Math.cos(a) - ay * Math.sin(a), dy = ax * Math.sin(a) + ay * Math.cos(a);
-          const r = walk(tx, ty, dx, dy);
+          const dx = ux * Math.cos(a) - uy * Math.sin(a), dy = ux * Math.sin(a) + uy * Math.cos(a);
+          const r = walk(sx, sy, dx, dy, backX, backY, fromCentre ? maxExt + (f.t1 - f.t0) : maxExt, fromCentre ? inBlob : null);
           const score = r.solidAt - 0.25 * deg;
           if (score > bestScore) { bestScore = score; best = r; best.dir = [dx, dy]; }
         }
       }
       const { solid, any } = best;
       // The app's 3x3 blur spreads the point's end by about a pixel; step back by that much.
-      if (solid) { tx = solid[0] - best.dir[0] * TIP_BACK; ty = solid[1] - best.dir[1] * TIP_BACK; }
-      else if (any && Math.hypot(any[0] - tx, any[1] - ty) <= 6 * pxPerMm) { tx = any[0]; ty = any[1]; }
+      if (solid) {
+        res.x = solid[0] - best.dir[0] * TIP_BACK; res.y = solid[1] - best.dir[1] * TIP_BACK;
+        res.ext = (fromCentre ? Math.max(0, best.solidAt - f.t1) : best.solidAt) / pxPerMm;
+      } else if (any && Math.hypot(any[0] - f.x, any[1] - f.y) <= 6 * pxPerMm) { res.x = any[0]; res.y = any[1]; }
+      res.dir = best.dir;
+      return res;
+    };
+
+    // Which way does the dart point? Darts land with the flights anywhere from well above the
+    // point to a little below it, so from some camera positions either end of the blob could
+    // be the tip. Clues: how likely each way is from where the camera is, the dart carrying
+    // on past the blob towards its tip (when only the flights stand out, the barrel and point
+    // continue from them), and the flights being much wider than the point and barrel.
+    // How much of the likely ways a dart sits point within about 25 degrees of (ox, oy).
+    const mass = (ox, oy) => {
+      let m = 0;
+      dirs.forEach(([dx, dy], j) => {
+        const c = (ox * dx + oy * dy) / (Math.hypot(dx, dy) || 1);
+        const k = (c - Math.cos((25 * Math.PI) / 180)) / (1 - Math.cos((25 * Math.PI) / 180));
+        if (k > 0) m += (dw ? dw[j] : 1) * k;
+      });
+      return m;
+    };
+    let pick;
+    if (!dirs) {
+      // One expected direction: trust it unless the blob clearly runs along a line close to it.
+      const cosA = ax * vx + ay * vy;
+      pick = elongation < 2.5 || cosA < Math.cos((35 * Math.PI) / 180) ? follow(vx, vy) : follow(ax, ay);
+    } else {
+      // Weigh three clues: how likely each way is for darts seen from this camera, which end
+      // is narrower, and whether the dart carries on past one end of the blob.
+      const vote = () => {
+        const F = follow(ax, ay), R = follow(-ax, -ay);
+        const v = Math.log((mass(ax, ay) + 0.1) / (mass(-ax, -ay) + 0.1)) + 1.5 * F.shape + (F.ext - R.ext) / 10;
+        return v >= 0 ? F : R;
+      };
+      if (elongation >= 2.5) pick = vote();
+      else {
+        // A compact blob (mostly the flights, seen face on): try every likely direction the
+        // dart could run in and keep the one it carries on furthest. If it doesn't carry on
+        // anywhere, go by the blob's shape if it has one, else by the usual direction.
+        const cands = dirs.map(([dx, dy]) => { const l = Math.hypot(dx, dy) || 1; return [dx / l, dy / l]; });
+        let top = 0;
+        for (const [ux, uy] of cands) top = Math.max(top, mass(ux, uy));
+        const tried = [];
+        let best = null, bestScore = -Infinity;
+        for (const [ux, uy] of cands) {
+          if (tried.some(([a, b]) => a * ux + b * uy > Math.cos((8 * Math.PI) / 180))) continue;
+          tried.push([ux, uy]);
+          const m = mass(ux, uy);
+          if (m < 0.25 * top) continue;
+          const r = follow(ux, uy, true);
+          const score = r.ext / 10 + 0.5 * Math.log(m + 0.1);
+          if (r.ext >= 3 && score > bestScore) { bestScore = score; best = r; }
+        }
+        pick = best || (elongation >= 1.5 ? vote() : follow(vx, vy));
+      }
     }
+    ax = pick.dir[0]; ay = pick.dir[1];
+    const tx = pick.x, ty = pick.y;
     return { x: tx + 0.5, y: ty + 0.5, elongation, axis: [ax, ay], expected: [vx, vy] };
   }
 
@@ -611,7 +702,9 @@
       const z = X * r1[2] + Y * r2[2] + Z * r3[2] + t[2];
       return [(f * x) / z + cx, (f * y) / z + cy];
     };
-    return { project, r3, f, cx, cy };
+    // Where the camera is, in board mm (board centre at 0, z out of the board towards it).
+    const centre = [-(r1[0] * t[0] + r1[1] * t[1] + r1[2] * t[2]), -(r2[0] * t[0] + r2[1] * t[1] + r2[2] * t[2]), -(r3[0] * t[0] + r3[1] * t[1] + r3[2] * t[2])];
+    return { project, r3, f, cx, cy, centre };
   }
 
   // Pixels connected to `seed` through pixels where ok(i) is true (seed included).
@@ -1238,20 +1331,45 @@
       return [x0 - x1, y0 - y1];
     }
 
-    // How long a whole dart looks on screen near these pixels, at the most it could
-    // (straight out, or drooping up to 30 degrees). Limits how far we follow it.
-    // Longest a dart (about 160 mm, leaning back by up to 30 degrees) can look on screen with
-    // its tip at pixel (x, y), plus a margin.
+    // All the directions a dart near pixel (x, y) could run on screen, flights towards tip:
+    // flights from 40 degrees above the point to 30 below, leaning up to 15 degrees sideways.
+    tipDirections(x, y) {
+      const [X, Y] = applyHomography(this.H, x, y);
+      const [x0, y0] = this.cam3.project(X, Y, 0);
+      const dirs = [];
+      const weights = [];
+      // How often darts sit like that, roughly: most land flat to somewhat flights-up.
+      const dw = { '-40': 0.4, '-25': 0.8, '-10': 1, '0': 1, '10': 0.8, '20': 0.5, '30': 0.3 }, yw = { '-15': 0.5, '0': 1, '15': 0.5 };
+      for (const droop of [-40, -25, -10, 0, 10, 20, 30]) {
+        for (const yaw of [-15, 0, 15]) {
+          const a = (droop * Math.PI) / 180, b = (yaw * Math.PI) / 180;
+          const [x1, y1] = this.cam3.project(X + 100 * Math.sin(b), Y - 100 * Math.sin(a), 100 * Math.cos(a) * Math.cos(b));
+          dirs.push([x0 - x1, y0 - y1]);
+          weights.push(dw[droop] * yw[yaw]);
+        }
+      }
+      return { main: this.tipDirection(x, y), dirs, weights };
+    }
+
+    // Longest a dart (about 160 mm, flights from 45 degrees above the point to 30 below) can
+    // look on screen with its tip at pixel (x, y), plus a margin. Limits how far we follow it.
     dartLengthAt(x, y) {
       const [X, Y] = applyHomography(this.H, x, y);
       const [x0, y0] = this.cam3.project(X, Y, 0);
       let best = 0;
-      for (const a of [0, 15, 30]) {
+      for (const a of [-45, -30, -15, 0, 15, 30]) {
         const r = (a * Math.PI) / 180;
         const [x1, y1] = this.cam3.project(X, Y - 165 * Math.sin(r), 165 * Math.cos(r));
         best = Math.max(best, Math.hypot(x1 - x0, y1 - y0));
       }
       return best * 1.08 + 3;
+    }
+
+    // How the camera looks at the board: degrees away from straight in front, and the
+    // camera's position in board mm (y < 0: below the bull).
+    viewAngle() {
+      const [X, Y, Z] = this.cam3.centre;
+      return { deg: (Math.atan2(Math.hypot(X, Y), Math.abs(Z)) * 180) / Math.PI, pos: [X, Y, Z] };
     }
 
     // Call when the board has been cleared by hand.
@@ -1512,7 +1630,7 @@
       // Grow the dart into nearby object-like changes (to take in the thin point), then find
       // its front end and follow it to where it meets the board.
       const comp = growInto(blob, this.w, this.h, (i) => kind(i) === 2);
-      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirection(x, y), kind, pxPerMm, (x, y) => this.dartLengthAt(x, y));
+      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirections(x, y), kind, pxPerMm, (x, y) => this.dartLengthAt(x, y));
       const board = applyHomography(this.H, tip.x, tip.y);
       const score = scoreAt(board[0], board[1]);
       this.ref = raw;

@@ -153,7 +153,12 @@
     showCalPrompt();
     buildDetector();
     pendingAlign = true; // the phone may have shifted while you were tapping
-    setMessage('Board set. If the phone moved while you tapped, it will be lined up again in a moment.');
+    // Seen from straight in front, a dart points almost at the camera and hides its own tip.
+    const view = detector && detector.viewAngle();
+    if (view && view.deg < 15) {
+      setMessage(`Board set. The phone is almost straight in front of the board (${Math.round(view.deg)}° off), where darts hide their own points. ` +
+        'For the best scoring, put it lower so it looks up at the board (around 30°, e.g. about 60 cm below the bull and 1 m out), or off to one side.');
+    } else setMessage('Board set. If the phone moved while you tapped, it will be lined up again in a moment.');
     render();
   }
 
@@ -319,7 +324,7 @@
       $('diag').textContent = `${d.moving ? 'Movement' : 'Still'} · moving patches ${d.lastMotion ?? 0} (counts from ${(d.lastLimit ?? 0) + 1}) · ` +
         `camera noise ${d.noise.toFixed(1)} · light ×${(d.lastFrameGain ?? 1).toFixed(2)} · ` +
         `shake ${!d.stab || !d.stab.patches ? 'off' : d.stab.ok ? `${d.stab.offset().toFixed(1)} px (jolt ${d.stab.jump.toFixed(1)})` : 'lost'} · ` +
-        `last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height}`;
+        `last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height} · view ${Math.round(d.viewAngle().deg)}°`;
     }
     if (pendingAlign && !detector.moving && detector.still >= detector.settleFrames) {
       pendingAlign = false;
