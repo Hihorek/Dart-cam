@@ -1,6 +1,6 @@
 // Measures how close detected tips are to where darts really enter the board.
 // Usage: node tests/eval_tip.js [dartsPerCamera] [roi|full]
-// Env: SHADOW=off|soft (default hard), SHOW=<n> CAMI=<camera> writes /tmp/show.ppm, WORST=1, BYE=1.
+// Env: SHADOW=off|soft (default hard), APP=1 (blur + Gaussian NOISE like the app), SHOW=<n> CAMI=<camera> writes /tmp/show.ppm, WORST=1, BYE=1.
 const V = require('../vision.js');
 const S = require('./sim3d.js');
 const N = +(process.argv[2] || 40);
@@ -19,6 +19,11 @@ const randDart = () => {
 let all = [], allOk = 0, allN = 0, k0 = 0;
 const MODE = process.argv[3] || 'roi';
 const SH = process.env.SHADOW === 'off' ? { shadows: false } : process.env.SHADOW === 'soft' ? { shadowFactor: 0.8 } : {};
+// APP=1: like the app, frames go through toGray's 3x3 blur and have Gaussian noise of an
+// average of a few phone frames (NOISE, default 3).
+const BLUR = !!process.env.APP;
+const NZ = process.env.APP ? { noiseStd: +(process.env.NOISE || 3) } : {};
+const blur = (g, W, H) => { const rgba = new Uint8ClampedArray(g.length * 4); for (let j = 0; j < g.length; j++) rgba[j * 4] = rgba[j * 4 + 1] = rgba[j * 4 + 2] = g[j]; return V.toGray(rgba, W, H); };
 // Crop to the board like the app does: bounding box of a 240 mm circle, processed at up to 720 px.
 function roiFor(pos) {
   const full = S.makeCamera({ pos });
@@ -40,8 +45,9 @@ for (const c of cams) {
   for (let k = 0; k < N; k++) {
     const earlier = Array.from({ length: k % 3 }, randDart);
     const d = randDart();
-    const before = S.renderFrame(cam, board, earlier, { seed: 2 * k + 1, ...SH });
-    const after = S.renderFrame(cam, board, earlier.concat([d]), { seed: 2 * k + 2, ...SH });
+    let before = S.renderFrame(cam, board, earlier, { seed: 2 * k + 1, ...SH, ...NZ });
+    let after = S.renderFrame(cam, board, earlier.concat([d]), { seed: 2 * k + 2, ...SH, ...NZ });
+    if (BLUR) { before = blur(before, cam.W, cam.H); after = blur(after, cam.W, cam.H); }
     const camModel = { f: cam.f / cam.ss, cx: (cam.fullW / 2 - cam.roi.x) * cam.scale, cy: (cam.fullH / 2 - cam.roi.y) * cam.scale };
     const det = new V.DartDetector({ width: cam.W, height: cam.H, homography: H, camera: MODE === 'roi' ? camModel : undefined });
     det.ref = before; det.prev = after;

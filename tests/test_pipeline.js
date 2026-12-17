@@ -79,3 +79,4 @@ console.log('noise std', noiseStd, 'flicker', FLICKER, 'lift', process.env.LIFT 
 const ok = JSON.stringify(got) === JSON.stringify(want) && events.some((e) => e.type === 'cleared');
 console.log(ok ? 'ALL PASS' : `FAIL: wanted ${want.join(' ')} then cleared`);
 process.exitCode = ok ? 0 : 1;
+module.exports = { cam, darts, det };

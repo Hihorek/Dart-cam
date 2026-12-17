@@ -309,7 +309,7 @@
     if (ev && ev.type !== 'moving') lastCheck = ev.type === 'dart' ? 'dart ' + ev.score.label : ev.type;
     if (ev) {
       // Recent events, for troubleshooting from the browser console (window.dartcamLog).
-      eventLog.push({ t: Math.round(performance.now()), type: ev.type, label: ev.score && ev.score.label, motion: detector.lastMotion, limit: detector.lastLimit, tone: detector.lastTone });
+      eventLog.push({ t: Math.round(performance.now()), type: ev.type, label: ev.score && ev.score.label, tip: ev.tipPx && [+ev.tipPx.x.toFixed(1), +ev.tipPx.y.toFixed(1)], size: [detector.w, detector.h], motion: detector.lastMotion, limit: detector.lastLimit });
       if (eventLog.length > 200) eventLog.shift();
     }
     if (rec) logClip(ev);
