@@ -155,10 +155,32 @@ function renderFrame(cam, boardImg, darts, opts = {}) {
   const ss = cam.ss, gain = opts.gain ?? 1;
   let seed = opts.seed ?? 1;
   const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  // opts.warp = {dx, dy, rot, scale}: the camera shook, so the picture moved by (dx, dy)
+  // output pixels, turned by rot degrees and grew by `scale` around its centre.
+  const wp = opts.warp;
+  let sample = (hx, hy) => img[hy * cam.w + hx];
+  let at = null;
+  if (wp && (wp.dx || wp.dy || wp.rot || (wp.scale && wp.scale !== 1))) {
+    const cx = cam.W / 2, cy = cam.H / 2, sc = wp.scale || 1;
+    const r = ((wp.rot || 0) * Math.PI) / 180, co = Math.cos(r) / sc, si = Math.sin(r) / sc;
+    // Output point -> where it was in the unshaken picture (output pixels).
+    at = (px, py) => {
+      const ux = px - cx - (wp.dx || 0), uy = py - cy - (wp.dy || 0);
+      return [cx + co * ux + si * uy, cy - si * ux + co * uy];
+    };
+    sample = (hx, hy, fx, fy) => {
+      const [qx, qy] = at(fx, fy);
+      const X = qx * ss - 0.5, Y = qy * ss - 0.5;
+      const x0 = Math.max(0, Math.min(cam.w - 2, Math.floor(X))), y0 = Math.max(0, Math.min(cam.h - 2, Math.floor(Y)));
+      const ax = Math.max(0, Math.min(1, X - x0)), ay = Math.max(0, Math.min(1, Y - y0));
+      const i = y0 * cam.w + x0;
+      return (img[i] * (1 - ax) + img[i + 1] * ax) * (1 - ay) + (img[i + cam.w] * (1 - ax) + img[i + cam.w + 1] * ax) * ay;
+    };
+  }
   for (let y = 0; y < cam.H; y++) {
     for (let x = 0; x < cam.W; x++) {
       let s = 0;
-      for (let dy = 0; dy < ss; dy++) for (let dx = 0; dx < ss; dx++) s += img[(y * ss + dy) * cam.w + x * ss + dx];
+      for (let dy = 0; dy < ss; dy++) for (let dx = 0; dx < ss; dx++) s += sample(x * ss + dx, y * ss + dy, x + (dx + 0.5) / ss, y + (dy + 0.5) / ss);
       // Sensor noise: uniform by default, or Gaussian with opts.noiseStd (closer to a real phone).
       const nz = opts.noiseStd ? opts.noiseStd * Math.sqrt(-2 * Math.log(rnd() + 1e-9)) * Math.cos(2 * Math.PI * rnd()) : (rnd() - 0.5) * (opts.noise ?? 6);
       out[y * cam.W + x] = Math.max(0, Math.min(255, (s / (ss * ss)) * gain + nz));

@@ -317,7 +317,9 @@
       drawDebug(gray);
       const d = detector;
       $('diag').textContent = `${d.moving ? 'Movement' : 'Still'} · moving patches ${d.lastMotion ?? 0} (counts from ${(d.lastLimit ?? 0) + 1}) · ` +
-        `camera noise ${d.noise.toFixed(1)} · light ×${(d.lastFrameGain ?? 1).toFixed(2)} · last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height}`;
+        `camera noise ${d.noise.toFixed(1)} · light ×${(d.lastFrameGain ?? 1).toFixed(2)} · ` +
+        `shake ${!d.stab || !d.stab.patches ? 'off' : d.stab.ok ? `${d.stab.offset().toFixed(1)} px (jolt ${d.stab.jump.toFixed(1)})` : 'lost'} · ` +
+        `last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height}`;
     }
     if (pendingAlign && !detector.moving && detector.still >= detector.settleFrames) {
       pendingAlign = false;

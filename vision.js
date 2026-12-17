@@ -708,6 +708,316 @@
     return { dx: fine.dx, dy: fine.dy, cost: fine.cost, startCost };
   }
 
+  // ---------- Steadying a shaking camera ----------
+
+  // A phone on a stand is never quite still: the stand wobbles, the wall shakes as a dart
+  // lands, the lens refocuses. Along the board's wires a shift of a tenth of a pixel already
+  // looks like movement, so the detector would wait forever for a still picture. The
+  // stabilizer follows small patches of the board (wire crossings, number edges) from a fixed
+  // first picture, the anchor, to each new frame, fits how the whole picture moved (shift,
+  // turn, zoom), and maps the frame back onto the anchor. Everything after that sees a steady
+  // picture, and the board outline from setup stays where it belongs.
+  const PATCH_R = 7; // patches are 15 x 15 pixels
+  const WOBBLE_PX = 0.3; // movement checks allow for the steadied picture being off by this much
+  const PATCH_N = (2 * PATCH_R + 1) * (2 * PATCH_R + 1);
+  const SEARCH = 3; // pixels searched around where each patch is expected
+  const GRID = 8; // patches picked from an 8 x 8 grid over the picture
+
+  class Stabilizer {
+    constructor(w, h, mask) {
+      this.w = w;
+      this.h = h;
+      this.mask = mask;
+      this.reset();
+    }
+
+    reset() {
+      this.patches = null;
+      this.A = [1, 0, 0, 0, 1, 0]; // anchor pixel (x, y) -> (A0 x + A1 y + A2, A3 x + A4 y + A5) now
+      this.lost = 0;
+      this.ok = false;
+      this.inliers = 0;
+      this.err = 0;
+      this.jump = 0;
+    }
+
+    // Use this picture as the anchor: pick the best patches to follow.
+    // keep: g is already lined up with the old anchor (an average of steadied frames), so the
+    // picture's current position is kept.
+    setAnchor(g, keep) {
+      const w = this.w, h = this.h, R = PATCH_R;
+      const A = this.A;
+      this.reset();
+      if (keep) this.A = A;
+      // Corner strength (smallest eigenvalue of the gradient structure tensor) over each
+      // patch, from summed-area tables. Patches along a single straight edge can't tell
+      // how far the picture slid along that edge, so they score low.
+      const W1 = w + 1;
+      const sxx = new Float64Array(W1 * (h + 1)), syy = new Float64Array(W1 * (h + 1)), sxy = new Float64Array(W1 * (h + 1));
+      const sm = new Int32Array(W1 * (h + 1));
+      for (let y = 0; y < h; y++) {
+        let rxx = 0, ryy = 0, rxy = 0, rm = 0;
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          let gx = 0, gy = 0;
+          if (x > 0 && x < w - 1) gx = (g[i + 1] - g[i - 1]) / 2;
+          if (y > 0 && y < h - 1) gy = (g[i + w] - g[i - w]) / 2;
+          rxx += gx * gx; ryy += gy * gy; rxy += gx * gy; rm += this.mask[i];
+          const k = (y + 1) * W1 + x + 1;
+          sxx[k] = sxx[k - W1] + rxx; syy[k] = syy[k - W1] + ryy; sxy[k] = sxy[k - W1] + rxy; sm[k] = sm[k - W1] + rm;
+        }
+      }
+      const box = (t, x, y) => {
+        const a = (y - R) * W1 + x - R, b = (y + R + 1) * W1 + x + R + 1;
+        return t[b] - t[(y - R) * W1 + x + R + 1] - t[(y + R + 1) * W1 + x - R] + t[a];
+      };
+      const margin = R + SEARCH + 3;
+      const cells = [];
+      for (let cy = 0; cy < GRID; cy++) {
+        for (let cx = 0; cx < GRID; cx++) {
+          const x0 = Math.max(margin, Math.floor((cx * w) / GRID)), x1 = Math.min(w - margin, Math.floor(((cx + 1) * w) / GRID));
+          const y0 = Math.max(margin, Math.floor((cy * h) / GRID)), y1 = Math.min(h - margin, Math.floor(((cy + 1) * h) / GRID));
+          let best = null;
+          for (let y = y0; y < y1; y += 2) {
+            for (let x = x0; x < x1; x += 2) {
+              if (box(sm, x, y) < PATCH_N) continue; // whole patch on the board
+              const a = box(sxx, x, y), c = box(syy, x, y), b = box(sxy, x, y);
+              const lam = (a + c) / 2 - Math.sqrt(((a - c) / 2) ** 2 + b * b);
+              if (!best || lam > best.lam) best = { x, y, lam };
+            }
+          }
+          if (best) cells.push(best);
+        }
+      }
+      if (!cells.length) return false;
+      const top = Math.max(...cells.map((c) => c.lam));
+      // A corner needs gradients of a few grey levels per pixel both ways.
+      const floor = Math.max(top * 0.03, PATCH_N * 4);
+      const patches = [];
+      for (const c of cells) {
+        if (c.lam < floor) continue;
+        const p = this.makePatch(g, c.x, c.y);
+        if (p) patches.push(p);
+      }
+      if (patches.length < 8) return false;
+      this.patches = patches;
+      this.ok = true;
+      return true;
+    }
+
+    // Template of the anchor around (x, y), evened out (mean 0, spread 1), with its gradients
+    // and the 2x2 matrix for refining a match to a fraction of a pixel.
+    makePatch(g, x0, y0) {
+      const w = this.w, R = PATCH_R;
+      const t = new Float32Array(PATCH_N), tx = new Float32Array(PATCH_N), ty = new Float32Array(PATCH_N);
+      let s = 0, s2 = 0;
+      for (let dy = -R, k = 0; dy <= R; dy++) {
+        for (let dx = -R; dx <= R; dx++, k++) {
+          const i = (y0 + dy) * w + x0 + dx;
+          t[k] = g[i];
+          s += g[i]; s2 += g[i] * g[i];
+          tx[k] = (g[i + 1] - g[i - 1]) / 2;
+          ty[k] = (g[i + w] - g[i - w]) / 2;
+        }
+      }
+      const mean = s / PATCH_N, sd = Math.sqrt(Math.max(1e-6, s2 / PATCH_N - mean * mean));
+      if (sd < 3) return null;
+      let hxx = 0, hyy = 0, hxy = 0;
+      for (let k = 0; k < PATCH_N; k++) {
+        t[k] = (t[k] - mean) / sd;
+        tx[k] /= sd; ty[k] /= sd;
+        hxx += tx[k] * tx[k]; hyy += ty[k] * ty[k]; hxy += tx[k] * ty[k];
+      }
+      const det = hxx * hyy - hxy * hxy;
+      if (det <= 1e-9) return null;
+      return { x: x0, y: y0, t, tx, ty, ixx: hyy / det, iyy: hxx / det, ixy: -hxy / det };
+    }
+
+    // Best whole-pixel match of patch p near (cx, cy) in g, by normalised correlation (so a
+    // change of brightness or contrast doesn't matter), refined to a fraction of a pixel.
+    // Returns {x, y, q} (where the patch's centre is now, and how well it matched) or null.
+    matchPatch(g, p, cx, cy, S) {
+      const w = this.w, h = this.h, R = PATCH_R, t = p.t;
+      if (cx - R - S < 1 || cy - R - S < 1 || cx + R + S >= w - 1 || cy + R + S >= h - 1) return null;
+      const side = 2 * S + 1;
+      const score = new Float32Array(side * side);
+      let best = -2, bi = 0;
+      for (let oy = -S, n = 0; oy <= S; oy++) {
+        for (let ox = -S; ox <= S; ox++, n++) {
+          let s = 0, s2 = 0, st = 0;
+          for (let dy = -R, k = 0; dy <= R; dy++) {
+            let i = (cy + oy + dy) * w + cx + ox - R;
+            for (let dx = -R; dx <= R; dx++, k++, i++) {
+              const v = g[i];
+              s += v; s2 += v * v; st += t[k] * v;
+            }
+          }
+          const v = s2 - (s * s) / PATCH_N;
+          const c = v > 1e-6 ? st / Math.sqrt(PATCH_N * v) : 0;
+          score[n] = c;
+          if (c > best) { best = c; bi = n; }
+        }
+      }
+      if (best < 0.5) return null;
+      const bx = (bi % side) - S, by = ((bi / side) | 0) - S;
+      // At the edge of the search: it lies further away than we looked.
+      if (Math.abs(bx) === S || Math.abs(by) === S) return null;
+      const at = (ox, oy) => score[(oy + S) * side + ox + S];
+      const para = (m, c0, p1) => { const d = m - 2 * c0 + p1; return d < 0 ? Math.max(-0.5, Math.min(0.5, (m - p1) / (2 * d))) : 0; };
+      let x = cx + bx + para(at(bx - 1, by), best, at(bx + 1, by));
+      let y = cy + by + para(at(bx, by - 1), best, at(bx, by + 1));
+      // Refine (Lucas-Kanade on the evened-out patch): a couple of steps is plenty.
+      const cur = new Float32Array(PATCH_N);
+      let q = best;
+      for (let it = 0; it < 3; it++) {
+        const fx = x - Math.floor(x), fy = y - Math.floor(y);
+        const x0 = Math.floor(x) - R, y0 = Math.floor(y) - R;
+        let s = 0, s2 = 0;
+        for (let dy = 0, k = 0; dy <= 2 * R; dy++) {
+          let i = (y0 + dy) * w + x0;
+          for (let dx = 0; dx <= 2 * R; dx++, k++, i++) {
+            const a = g[i] + (g[i + 1] - g[i]) * fx, b = g[i + w] + (g[i + w + 1] - g[i + w]) * fx;
+            const v = a + (b - a) * fy;
+            cur[k] = v; s += v; s2 += v * v;
+          }
+        }
+        const mean = s / PATCH_N, sd = Math.sqrt(Math.max(1e-6, s2 / PATCH_N - mean * mean));
+        let bxs = 0, bys = 0, cc = 0;
+        for (let k = 0; k < PATCH_N; k++) {
+          const v = (cur[k] - mean) / sd;
+          const e = v - t[k];
+          bxs += p.tx[k] * e; bys += p.ty[k] * e; cc += v * t[k];
+        }
+        q = cc / PATCH_N;
+        const ddx = p.ixx * bxs + p.ixy * bys, ddy = p.ixy * bxs + p.iyy * bys;
+        x -= ddx; y -= ddy;
+        if (Math.abs(ddx) + Math.abs(ddy) < 0.01) break;
+      }
+      if (Math.abs(x - (cx + bx)) > 1 || Math.abs(y - (cy + by)) > 1 || x - R < 1 || y - R < 1 || x + R >= w - 2 || y + R >= h - 2) return null;
+      return { x, y, q };
+    }
+
+    // Weighted least-squares fit of how anchor points u moved to points v, ignoring the ones
+    // that disagree (a patch covered by a dart or a hand). Returns the map, or null.
+    fitMotion(us, vs, ws) {
+      const n = us.length, cx = this.w / 2, cy = this.h / 2;
+      const wt = ws.slice();
+      let A = null, scale = 0, inl = 0;
+      for (let it = 0; it < 5; it++) {
+        let sw = 0;
+        for (let k = 0; k < n; k++) sw += wt[k] > 0 ? 1 : 0;
+        if (sw < 3) return null;
+        if (sw >= 8) {
+          // Affine: x' = a(x-cx) + b(y-cy) + c, separately for each coordinate.
+          const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], bx = [0, 0, 0], by = [0, 0, 0];
+          for (let k = 0; k < n; k++) {
+            const q = wt[k];
+            if (!q) continue;
+            const r = [us[k][0] - cx, us[k][1] - cy, 1];
+            for (let i = 0; i < 3; i++) {
+              for (let j = 0; j < 3; j++) M[i][j] += q * r[i] * r[j];
+              bx[i] += q * r[i] * vs[k][0];
+              by[i] += q * r[i] * vs[k][1];
+            }
+          }
+          const px = solveLinear(M.map((r) => r.slice()), bx.slice()), py = solveLinear(M.map((r) => r.slice()), by.slice());
+          if (!px || !py) return null;
+          A = [px[0], px[1], px[2] - px[0] * cx - px[1] * cy, py[0], py[1], py[2] - py[0] * cx - py[1] * cy];
+        } else {
+          // Too few to fit a turn or zoom reliably: keep those from before, fit the shift.
+          const P = this.A;
+          let sx = 0, sy = 0, s = 0;
+          for (let k = 0; k < n; k++) {
+            if (!wt[k]) continue;
+            const [x, y] = us[k];
+            sx += wt[k] * (vs[k][0] - (P[0] * x + P[1] * y)); sy += wt[k] * (vs[k][1] - (P[3] * x + P[4] * y)); s += wt[k];
+          }
+          A = [P[0], P[1], sx / s, P[3], P[4], sy / s];
+        }
+        const res = us.map(([x, y], k) => Math.hypot(A[0] * x + A[1] * y + A[2] - vs[k][0], A[3] * x + A[4] * y + A[5] - vs[k][1]));
+        const sorted = res.filter((_, k) => ws[k] > 0).sort((p, q) => p - q);
+        scale = Math.max(0.08, 1.4826 * sorted[sorted.length >> 1]);
+        const cut = Math.max(0.4, 3 * scale);
+        inl = 0;
+        for (let k = 0; k < n; k++) {
+          const r = res[k] / cut;
+          wt[k] = ws[k] > 0 && r < 1 ? ws[k] * (1 - r * r) ** 2 : 0;
+          if (wt[k] > 0) inl++;
+        }
+      }
+      return { A, inliers: inl, err: scale };
+    }
+
+    // Find where the anchor is in this frame. Returns true if it was found.
+    track(g) {
+      if (!this.patches) return false;
+      const P = this.A;
+      const run = (S, guess) => {
+        const us = [], vs = [], ws = [];
+        for (const p of this.patches) {
+          const ex = guess[0] * p.x + guess[1] * p.y + guess[2], ey = guess[3] * p.x + guess[4] * p.y + guess[5];
+          const m = this.matchPatch(g, p, Math.round(ex), Math.round(ey), S);
+          if (!m) continue;
+          us.push([p.x, p.y]); vs.push([m.x, m.y]); ws.push(Math.min(1, (m.q - 0.5) * 2.5));
+        }
+        if (us.length < Math.max(4, this.patches.length * 0.3)) return null;
+        const f = this.fitMotion(us, vs, ws);
+        return f && f.inliers >= Math.max(4, this.patches.length * 0.3) ? f : null;
+      };
+      let f = run(SEARCH, P);
+      if (!f && (this.lost < 2 || this.lost % 4 === 3)) {
+        // A big jolt: look much further. While something keeps covering the board, only now
+        // and then, as it takes a while.
+        f = run(SEARCH + 6, P) || run(SEARCH + 6, [1, 0, 0, 0, 1, 0]);
+      }
+      if (!f) {
+        this.lost++;
+        this.ok = false;
+        return false;
+      }
+      const cxp = this.w / 2, cyp = this.h / 2;
+      const was = [P[0] * cxp + P[1] * cyp + P[2], P[3] * cxp + P[4] * cyp + P[5]];
+      this.A = f.A;
+      this.jump = Math.hypot(f.A[0] * cxp + f.A[1] * cyp + f.A[2] - was[0], f.A[3] * cxp + f.A[4] * cyp + f.A[5] - was[1]);
+      this.inliers = f.inliers;
+      this.err = f.err;
+      this.lost = 0;
+      this.ok = true;
+      return true;
+    }
+
+    // How far (pixels) the anchor's corners and centre are from where they started.
+    offset() {
+      const A = this.A, w = this.w, h = this.h;
+      let m = 0;
+      for (const [x, y] of [[0, 0], [w, 0], [0, h], [w, h], [w / 2, h / 2]]) {
+        m = Math.max(m, Math.hypot(A[0] * x + A[1] * y + A[2] - x, A[3] * x + A[4] * y + A[5] - y));
+      }
+      return m;
+    }
+
+    // The frame mapped back onto the anchor (bilinear sampling).
+    warp(src) {
+      if (this.offset() < 0.02) return src;
+      const [a, b, c, d, e, f] = this.A;
+      const w = this.w, h = this.h;
+      const out = new Uint8Array(w * h);
+      const xmax = w - 1.001, ymax = h - 1.001;
+      for (let y = 0, i = 0; y < h; y++) {
+        let sx = b * y + c, sy = e * y + f;
+        for (let x = 0; x < w; x++, i++, sx += a, sy += d) {
+          const X = sx < 0 ? 0 : sx > xmax ? xmax : sx;
+          const Y = sy < 0 ? 0 : sy > ymax ? ymax : sy;
+          const x0 = X | 0, y0 = Y | 0, fx = X - x0, fy = Y - y0, j = y0 * w + x0;
+          const top = src[j] + (src[j + 1] - src[j]) * fx;
+          const bot = src[j + w] + (src[j + w + 1] - src[j + w]) * fx;
+          out[i] = top + (bot - top) * fy + 0.5;
+        }
+      }
+      return out;
+    }
+  }
+
   // ---------- Detector ----------
 
   // Watches frames, waits for the picture to settle after movement, then compares
@@ -749,6 +1059,8 @@
         }
       }
       this.blockCount = bc;
+      // Steadies the picture when the phone shakes a little (see Stabilizer).
+      this.stab = opts.steady === false ? null : new Stabilizer(this.w, this.h, mask);
       this.noise = 4; // estimated camera noise per pixel (standard deviation, grey levels)
       this.blockNoise = 1.5; // estimated noise of the change in a block's average between frames
       this.reset();
@@ -769,6 +1081,29 @@
       this.runBlocks = null;
       this.movingFor = 0;
       this.lateCheck = false;
+      this.anchorWait = 0;
+      if (this.stab) this.stab.reset();
+    }
+
+    // Map a camera frame onto the anchor picture, undoing small camera shake. Before there
+    // is an anchor, the first frame becomes it.
+    steady(gray) {
+      const st = this.stab;
+      if (!st) return gray;
+      if (!st.patches) {
+        // Nothing to follow yet (or the board had too little detail): try again now and then.
+        if (this.anchorWait-- <= 0) {
+          if (!st.setAnchor(gray)) this.anchorWait = 30;
+        }
+        return gray;
+      }
+      st.track(gray);
+      if (!st.ok && st.lost >= 10 && !this.ref) {
+        // Lost from the start (the first frame had a hand in it, say): start again here.
+        st.setAnchor(gray);
+        return gray;
+      }
+      return st.warp(gray);
     }
 
     // Forget the reference picture; a new one is taken once the picture is steady.
@@ -934,14 +1269,23 @@
       changed.fill(0);
       const diffs = new Float32Array(this.blockCount);
       const blockThr = Math.max(3, 4.5 * this.blockNoise);
-      for (let i = 0, k = 0; i < cur.length; i++) {
-        if (!bm[i]) continue;
-        const pv = gains[i] * prev[i];
-        const d = Math.abs(cur[i] - pv);
-        diffs[k++] = d;
-        // Darts change a block by far more than 5% of its brightness; flicker left over
-        // after the correction doesn't.
-        if (d > blockThr && d > 0.05 * pv) changed[i] = 1;
+      for (let by = 0, k = 0; by < bh; by++) {
+        for (let bx = 0; bx < bw; bx++) {
+          const i = by * bw + bx;
+          if (!bm[i]) continue;
+          const pv = gains[i] * prev[i];
+          const d = Math.abs(cur[i] - pv);
+          diffs[k++] = d;
+          // Next to an edge (a wire, a segment border) a block's brightness changes with the
+          // slightest wobble: allow for the picture being off by a fraction of a pixel.
+          // (Neighbouring blocks' difference / 4 = change per pixel of shift.)
+          const gx = bx > 0 && bx < bw - 1 ? Math.abs(prev[i + 1] - prev[i - 1]) : 0;
+          const gy = by > 0 && by < bh - 1 ? Math.abs(prev[i + bw] - prev[i - bw]) : 0;
+          const tol = WOBBLE_PX * 0.25 * gains[i] * Math.max(gx, gy);
+          // Darts change a block by far more than 5% of its brightness; flicker left over
+          // after the correction doesn't.
+          if (d > blockThr + tol && d > 0.05 * pv) changed[i] = 1;
+        }
       }
       let motion = 0, lone = 0;
       for (let by = 0; by < bh; by++) {
@@ -966,7 +1310,9 @@
     // Returns an event or null:
     //  {type:'dart', tipPx:{x,y}, board:[X,Y], score}
     //  {type:'cleared'} | {type:'blocked'} | {type:'moving'} | {type:'rebased'}
-    processFrame(gray) {
+    processFrame(input) {
+      const gray = this.steady(input);
+      this.lastInput = input;
       const blocks = this.blocks(gray);
       if (!this.prevBlocks) {
         this.prevBlocks = blocks;
@@ -1039,6 +1385,9 @@
       if (!this.ref) {
         if (this.accN >= this.settleFrames) {
           this.ref = this.lastAvg = this.takeAverage();
+          // Follow patches of this cleaner, averaged picture from now on (it is already
+          // lined up with the anchor).
+          if (this.stab && this.stab.ok) this.stab.setAnchor(this.ref, true);
           this.moving = false;
           this.movingFor = 0;
           this.runBlocks = null;
@@ -1081,8 +1430,12 @@
         // what we see now.
         this.stale = late ? (this.stale || 0) + 1 : 0;
         if (this.stale >= 3) {
-          this.ref = avg;
           this.stale = 0;
+          if (this.stab && this.stab.patches && !this.stab.ok) {
+            // The camera moved too far to follow: start again from what it sees now.
+            this.stab.setAnchor(this.lastInput);
+            this.resetReference();
+          } else this.ref = avg;
           return { type: 'rebased' };
         }
       } else this.stale = 0;
@@ -1174,7 +1527,7 @@
     scoreAt, throwLabel,
     toGray, buildBoardMask, diffMap, matchTone, largestBlob, findTipGeom, estimateShift,
     estimateFocal, boardNormalVanishing, cameraFromHomography,
-    DartDetector,
+    DartDetector, Stabilizer,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.DartVision = api;
