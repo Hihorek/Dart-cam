@@ -1,7 +1,7 @@
 // Measures how close detected tips are to where darts really enter the board.
 // Usage: node tests/eval_tip.js [dartsPerCamera] [roi|full]
 // Env: SHADOW=off|soft (default hard), APP=1 (blur + Gaussian NOISE like the app), SHOW=<n> CAMI=<camera> writes /tmp/show.ppm, WORST=1, BYE=1,
-// LOOK=dark, PORTRAIT=1, TARGET (see below). Igor's side-on setup with black darts:
+// LOOK=dark, DARTS=silver, PORTRAIT=1, TARGET (see below). Igor's side-on setup with black darts:
 // LOOK=dark PORTRAIT=1 TARGET='[0,-200,0]' CAMS='[[-560,-150,450],[-700,-200,560],[-450,-500,700]]' APP=1 NOISE=1 DROOP=-25,15
 const V = require('../vision.js');
 const S = require('./sim3d.js');
@@ -16,6 +16,8 @@ const cams = process.env.CAMS ? JSON.parse(process.env.CAMS).map((pos) => ({ nam
 // LOOK=dark: black darts, black surround, cream wall. PORTRAIT=1: the phone stands upright.
 // TARGET='[x,y,z]': where the phone points (board mm), so the board can sit off-centre.
 if (process.env.LOOK === 'dark') S.look.dark = true;
+// DARTS=silver: silver barrels with a dark point, black shafts and flights (like Igor's).
+if (process.env.DARTS) S.look.darts = process.env.DARTS;
 const FRAME = process.env.PORTRAIT ? { fullW: 1080, fullH: 1920, fRatio: 1.3 } : { fullW: 1920, fullH: 1080 };
 const TARGET = process.env.TARGET ? JSON.parse(process.env.TARGET) : [0, 0, 0];
 // DROOP=lo,hi: how far the back of the dart drops (negative: flights higher than the point).

@@ -458,8 +458,12 @@
   // A slightly-darker pixel with this many shadow-like pixels within 2 px is deep in a
   // shadow's blurred edge.
   const RIM_FULL = 6;
+  // A change to less than this fraction of the board's brightness is darker than shadows get.
+  const DARK_POINT = 0.45;
 
-  function findTipGeom(blob, w, h, vp, faint, pxPerMm, maxWalk = Infinity) {
+  // more: optional { pointEnd(x, y, ux, uy), pxPerMmAlong(x, y, ux, uy) } (see DartDetector).
+  function findTipGeom(blob, w, h, vp, faint, pxPerMm, maxWalk = Infinity, more = {}) {
+    const pointEnd = more.pointEnd || null;
     const n = blob.length;
     let mx = 0, my = 0;
     for (const i of blob) { mx += i % w; my += (i / w) | 0; }
@@ -495,6 +499,17 @@
     // Point the axis towards the vanishing point (towards the tip).
     if (ax * vx + ay * vy < 0) { ax = -ax; ay = -ay; }
     const elongation = l1 / Math.max(l2, 1e-6);
+    // How wide the blob is across its length (mm), leaving out stray pixels.
+    let narrow = false;
+    {
+      const p = [];
+      for (const i of blob) p.push(-((i % w) - mx) * ay + (((i / w) | 0) - my) * ax);
+      p.sort((a, b) => a - b);
+      // Across the dart the board's scale can differ a lot from pxPerMm when seen from the side.
+      const across = more.pxPerMmAlong ? more.pxPerMmAlong(mx, my, -ay, ax) : pxPerMm;
+      const width = (p[Math.floor(p.length * 0.95)] - p[Math.floor(p.length * 0.05)]) / across;
+      narrow = width <= 12;
+    }
 
     // Where the blob ends in direction (ux, uy), on its centre line there, and how wide its
     // two ends are (> 0: the back end is wider than the front end).
@@ -696,7 +711,37 @@
       // is narrower, and whether the dart carries on past one end of the blob.
       const vote = () => {
         const F = follow(ax, ay), R = follow(-ax, -ay);
-        const v = Math.log((mass(ax, ay) + 0.1) / (mass(-ax, -ay) + 0.1)) + 1.5 * F.shape + (F.ext - R.ext) / 10;
+        let e = (F.ext - R.ext) / 10;
+        if (narrow) {
+          // The blob is only as wide as a barrel (a shiny barrel is often the clearest part
+          // of a dart). If the dart carries on past one end for longer than a point could
+          // and ends in something wide, that is the shaft and flights: that end is the back.
+          const pointMax = (f) => (lenAt ? (0.25 * lenAt(f.x, f.y)) / pxPerMm : 40);
+          // Width (mm) of the changed area just behind where a walk ended: flights are wide,
+          // the point is thin.
+          const endWidth = (f) => {
+            const [dx, dy] = f.dir;
+            let most = 0;
+            for (let b = 2; b <= 10; b += 2) {
+              const cx = f.x - dx * b * pxPerMm, cy = f.y - dy * b * pxPerMm;
+              let lo = 0, hi = 0;
+              for (const sg of [-1, 1]) {
+                let miss = 0, o = 0;
+                for (let q = 1; q <= 30 * pxPerMm; q++) {
+                  const x = Math.round(cx - dy * q * sg), y = Math.round(cy + dx * q * sg);
+                  if (x < 0 || y < 0 || x >= w || y >= h || !faint(y * w + x)) { if (++miss > 2) break; } else { miss = 0; o = q; }
+                }
+                if (sg < 0) lo = o; else hi = o;
+              }
+              most = Math.max(most, (lo + hi + 1) / pxPerMm);
+            }
+            return most;
+          };
+          const back = (f) => f.ext > pointMax(f) && endWidth(f) > 10;
+          const ev = (f) => (back(f) ? -f.ext : f.ext) / 10;
+          e = ev(F) - ev(R);
+        }
+        const v = Math.log((mass(ax, ay) + 0.1) / (mass(-ax, -ay) + 0.1)) + 1.5 * F.shape + e;
         return v >= 0 ? F : R;
       };
       // Try every likely direction the dart could run in from the blob's centre and keep the
@@ -736,6 +781,29 @@
         // (Not for light darts: there the extra freedom mostly finds soft shadows.)
         const v = vote(), hub = faint && faint.hidden ? fromHub() : null;
         pick = hub && hub.ext > v.ext + 10 ? hub : v;
+        // Width (mm) of the blob's front end, a little back from the very end.
+        const frontWidth = (ux, uy) => {
+          let t0 = Infinity, t1 = -Infinity;
+          const t = [], p = [];
+          for (const i of blob) {
+            const dx = (i % w) - mx, dy = ((i / w) | 0) - my;
+            t.push(dx * ux + dy * uy); p.push(-dx * uy + dy * ux);
+            t0 = Math.min(t0, t[t.length - 1]); t1 = Math.max(t1, t[t.length - 1]);
+          }
+          const band = [];
+          for (let k = 0; k < t.length; k++) if (t[k] <= t1 - 0.05 * (t1 - t0) && t[k] >= t1 - 0.2 * (t1 - t0)) band.push(p[k]);
+          if (band.length < 3) return 0;
+          band.sort((a, b) => a - b);
+          const across = more.pxPerMmAlong ? more.pxPerMmAlong(mx, my, -uy, ux) : pxPerMm;
+          return (band[Math.floor(band.length * 0.9)] - band[Math.floor(band.length * 0.1)] + 1) / across;
+        };
+        if (narrow && pointEnd && pick === v && pick.ext < 3 && frontWidth(pick.dir[0], pick.dir[1]) >= 4.5) {
+          // Only the barrel shows and nothing carries on past its front: the point is there
+          // but can't be seen (a dark point on a dark segment). It reaches the board about a
+          // point's length on.
+          const q = pointEnd(pick.x, pick.y, pick.dir[0], pick.dir[1]);
+          if (q) pick = { ...pick, x: q[0], y: q[1] };
+        }
       } else pick = fromHub() || (elongation >= 1.5 ? vote() : follow(vx, vy));
     }
     ax = pick.dir[0]; ay = pick.dir[1];
@@ -1409,6 +1477,22 @@
 
     // Longest a dart (about 160 mm, flights from 45 degrees above the point to 30 below) can
     // look on screen with its tip at pixel (x, y), plus a margin. Limits how far we follow it.
+    // Where the point reaches the board, for a barrel whose front end is at pixel (fx, fy) and
+    // which points along (ux, uy) on screen: the spot a point's length (30 mm) out from the
+    // board appears at the barrel's front.
+    pointEnd(fx, fy, ux, uy) {
+      if (!this.cam3) return null;
+      let best = null, bestD = Infinity;
+      for (let s = 0; s <= 120; s += 0.5) {
+        const tx = fx + ux * s, ty = fy + uy * s;
+        const [X, Y] = applyHomography(this.H, tx, ty);
+        const [qx, qy] = this.cam3.project(X, Y, 30);
+        const d = Math.hypot(qx - fx, qy - fy);
+        if (d < bestD) { bestD = d; best = [tx, ty]; }
+      }
+      return best;
+    }
+
     dartLengthAt(x, y) {
       const [X, Y] = applyHomography(this.H, x, y);
       const [x0, y0] = this.cam3.project(X, Y, 0);
@@ -1691,8 +1775,11 @@
       // The tip search needs a lighter touch: the steel point is also only a little darker
       // than a light segment, and its end sits right by its own shadow. There a rim pixel can
       // carry on the point but only one deep in a shadow's edge can't start it (see walk).
-      const walkKind = (i) => kind0(i);
-      walkKind.weak = weak;
+      // A dark (black) point on a light segment looks like a shadow, but a far darker one than
+      // room lights cast: count that as part of the dart.
+      const deep = (i) => ref[i] > 45 && gray[i] < ref[i] * DARK_POINT;
+      const walkKind = (i) => { const k = kind0(i); return k === 1 && deep(i) ? 2 : k; };
+      walkKind.weak = (i) => weak(i) && !deep(i);
       walkKind.rim = (i) => rim[i] >= RIM_FULL;
       // Find the dart itself, leaving out its shadow where we can tell them apart. Shadows
       // only ever make the board darker, and not by much in a well-lit room, so among the
@@ -1742,7 +1829,10 @@
         if (v === undefined) { v = this.dartLengthAt(cx * 8 + 4, cy * 8 + 4); lens.set(key, v); }
         return v;
       };
-      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirections(x, y), walkKind, pxPerMm, lenAt);
+      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirections(x, y), walkKind, pxPerMm, lenAt, {
+        pointEnd: (x, y, ux, uy) => this.pointEnd(x, y, ux, uy),
+        pxPerMmAlong: (x, y, ux, uy) => { const a = applyHomography(this.H, x, y), b = applyHomography(this.H, x + ux * 10, y + uy * 10); return 10 / (Math.hypot(b[0] - a[0], b[1] - a[1]) || 1); },
+      });
       const board = applyHomography(this.H, tip.x, tip.y);
       const score = scoreAt(board[0], board[1]);
       this.ref = raw;
