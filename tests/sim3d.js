@@ -44,9 +44,14 @@ function makeCamera({ pos, target = [0, 0, 0], fullW = 1920, fullH = 1080, fRati
   return { W, H, ss, w, h, f, pos, project, projectFull, Hb2i, Hi2b, fullW, fullH, roi, scale };
 }
 
+// How things look. look.dark = true: black darts (barrel, shaft and flights) with a silver
+// point, a wide black surround around the board and a cream wall, like a real home setup.
+const look = { dark: false };
+
 // Grey level of the board surface at board point (X, Y).
 function boardShade(X, Y) {
   const r = Math.hypot(X, Y);
+  if (look.dark && r > 225) return r > 330 ? 200 : 24; // surround, then the wall
   if (r > 225) return 125; // wall
   if (r > 170) return 35; // number ring
   const R = V.RING;
@@ -96,9 +101,10 @@ function dartSamples(d) {
   const T = [d.x, d.y, 0];
   const dir = dartDir(d);
   const out = [];
-  for (const [a, b, r, g] of DART) {
-    for (let s = a; s <= b; s += 0.4) out.push({ P: add(T, mul(dir, s)), r, g });
-  }
+  const darkGrey = [165, 30, 38];
+  DART.forEach(([a, b, r, g], k) => {
+    for (let s = a; s <= b; s += 0.4) out.push({ P: add(T, mul(dir, s)), r, g: look.dark ? darkGrey[k] : g });
+  });
   // Two crossed flights, rotated by d.spin.
   const spin = d.spin ?? 0.4;
   const u0 = norm(cross(dir, [0, 0, 1]).some((v) => Math.abs(v) > 1e-6) ? cross(dir, [0, 0, 1]) : [1, 0, 0]);
@@ -109,7 +115,7 @@ function dartSamples(d) {
     for (let s = FLIGHT.from; s <= FLIGHT.to; s += 0.8) {
       const width = FLIGHT.half * Math.min(1, (s - FLIGHT.from) / 18);
       for (let q = -width; q <= width; q += 0.8) {
-        out.push({ P: add(add(T, mul(dir, s)), mul(u, q)), r: 0.5, g: FLIGHT.grey });
+        out.push({ P: add(add(T, mul(dir, s)), mul(u, q)), r: 0.5, g: look.dark ? 28 : FLIGHT.grey });
       }
     }
   }
@@ -199,4 +205,4 @@ function calPoints(cam, jitter = 0, seed = 3) {
   });
 }
 
-module.exports = { makeCamera, renderBoard, renderFrame, calPoints, dartSamples };
+module.exports = { makeCamera, renderBoard, renderFrame, calPoints, dartSamples, look };

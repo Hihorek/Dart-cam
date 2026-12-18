@@ -453,6 +453,12 @@
   const SOLID_RUN = 3; // object-like pixels in a row that count as the dart's point
   const GAP_MM = 8; // longest stretch of the dart that may be invisible (a white shaft on white)
   const TIP_BACK = 1; // pixels the app's blur adds to the end of the point
+  // Darker than this (grey level) counts as a black dart.
+  const DARK_DART = 70;
+  // A slightly-darker pixel with this many shadow-like pixels within 2 px is deep in a
+  // shadow's blurred edge.
+  const RIM_FULL = 6;
+
   function findTipGeom(blob, w, h, vp, faint, pxPerMm, maxWalk = Infinity) {
     const n = blob.length;
     let mx = 0, my = 0;
@@ -538,8 +544,13 @@
     const maxGap = Math.max(2, Math.round(GAP_MM * pxPerMm));
     // Walk forward one pixel at a time from (sx, sy) in direction (dx, dy), letting the path
     // bend slightly to stay on the dart (the fitted axis is rarely exactly on the thin point).
+    // A dart can also vanish where it is the same shade as the board behind it (a black
+    // barrel over a black segment). faint.hidden(i) says whether it could be hiding at pixel i;
+    // such stretches don't count as gaps, up to this much in all (seen from the side, most of
+    // a black dart can be over black).
+    const maxHidden = Math.round(200 * pxPerMm);
     const walk = (sx, sy, dx, dy, backX, backY, maxExt, inside) => {
-      let px = sx, py = sy, off = 0, gap = 0, run = 0;
+      let px = sx, py = sy, off = 0, gap = 0, run = 0, hid = 0;
       let solid = null, any = null, solidAt = 0;
       for (let s = 1; s <= maxExt; s++) {
         let bestK = 0, bestO = 0;
@@ -591,11 +602,16 @@
               }
             }
           }
+          // The blurred rim of a shadow can carry on a run of the point (whose end sits by
+          // its own shadow) but can't start one.
+          if (solidHere && faint.rim && run === 0 && faint.rim(Math.round(py + dx * bestO) * w + Math.round(px - dy * bestO))) solidHere = false;
           run = solidHere ? run + 1 : 0;
           if (run >= SOLID_RUN) { solid = pos; solidAt = s; }
         } else {
           run = 0;
-          if (++gap > maxGap) break;
+          const xi = Math.round(px - dy * off), yi = Math.round(py + dx * off);
+          if (faint.hidden && hid < maxHidden && xi >= 0 && xi < w && yi >= 0 && yi < h && faint.hidden(yi * w + xi)) hid++;
+          else if (++gap > maxGap) break;
         }
       }
       return { solid, any, solidAt };
@@ -604,29 +620,52 @@
     // axis can be off by several degrees (the flights pull it), so also try directions around
     // it and keep the one that follows the dart furthest.
     let inBlob = null;
-    const follow = (ux, uy, fromCentre) => {
+    const follow = (ux, uy, fromCentre, lanes) => {
       const f = frontOf(ux, uy);
       const res = { x: f.x, y: f.y, shape: f.shape, ext: 0, dir: [ux, uy] };
       if (!faint) return res;
       const backX = mx + ux * f.t0, backY = my + uy * f.t0;
-      if (fromCentre && !inBlob) { inBlob = new Uint8Array(w * h); for (const i of blob) inBlob[i] = 1; }
-      const sx = fromCentre ? mx : f.x, sy = fromCentre ? my : f.y;
-      const maxExt = lenAt ? 90 * pxPerMm : Math.max(3, Math.min(90 * pxPerMm, maxWalk - (f.t1 - f.t0)));
-      let best = null, bestScore = -Infinity;
-      for (let deg = 0; deg <= FAN_DEG; deg += 2) {
-        for (const sg of deg ? [1, -1] : [1]) {
-          const a = (sg * deg * Math.PI) / 180;
-          const dx = ux * Math.cos(a) - uy * Math.sin(a), dy = ux * Math.sin(a) + uy * Math.cos(a);
-          const r = walk(sx, sy, dx, dy, backX, backY, fromCentre ? maxExt + (f.t1 - f.t0) : maxExt, fromCentre ? inBlob : null);
-          const score = r.solidAt - 0.25 * deg;
-          if (score > bestScore) { bestScore = score; best = r; best.dir = [dx, dy]; }
+      const fan = (sx, sy, maxExt, inside) => {
+        let best = null, bestScore = -Infinity;
+        for (let deg = 0; deg <= FAN_DEG; deg += 2) {
+          for (const sg of deg ? [1, -1] : [1]) {
+            const a = (sg * deg * Math.PI) / 180;
+            const dx = ux * Math.cos(a) - uy * Math.sin(a), dy = ux * Math.sin(a) + uy * Math.cos(a);
+            const r = walk(sx, sy, dx, dy, backX, backY, maxExt, inside);
+            const score = r.solidAt - 0.25 * deg;
+            if (score > bestScore) { bestScore = score; best = r; best.dir = [dx, dy]; best.score = score; }
+          }
         }
+        return best;
+      };
+      // With lenAt the dart's length is checked as we go; seen from the side a dart can look
+      // much longer than the board's scale suggests.
+      const maxExt = lenAt ? 220 * pxPerMm : Math.max(3, Math.min(90 * pxPerMm, maxWalk - (f.t1 - f.t0)));
+      let best, extPx;
+      if (fromCentre && lanes) {
+        // The dart's line need not pass through the middle of the blob (only part of the
+        // flights may show), so try lanes across the whole blob, each from its front edge.
+        const step = Math.max(1.5, pxPerMm), fronts = new Map();
+        for (const i of blob) {
+          const dx = (i % w) - mx, dy = ((i / w) | 0) - my, t = dx * ux + dy * uy, L = Math.round((-dx * uy + dy * ux) / step);
+          if (!(fronts.get(L) >= t)) fronts.set(L, t);
+        }
+        let bestScore = -Infinity;
+        for (const [L, t] of fronts) {
+          const q = L * step, r = fan(mx + ux * t - uy * q, my + uy * t + ux * q, maxExt, null);
+          const e = t + r.solidAt - f.t1, score = (r.solidAt ? e : -1e9) + (r.score - r.solidAt) - 0.1 * Math.abs(q);
+          if (score > bestScore) { bestScore = score; best = r; extPx = r.solidAt ? e : 0; }
+        }
+      } else {
+        if (fromCentre && !inBlob) { inBlob = new Uint8Array(w * h); for (const i of blob) inBlob[i] = 1; }
+        best = fromCentre ? fan(mx, my, maxExt + (f.t1 - f.t0), inBlob) : fan(f.x, f.y, maxExt, null);
+        extPx = fromCentre ? best.solidAt - f.t1 : best.solidAt;
       }
       const { solid, any } = best;
       // The app's 3x3 blur spreads the point's end by about a pixel; step back by that much.
       if (solid) {
         res.x = solid[0] - best.dir[0] * TIP_BACK; res.y = solid[1] - best.dir[1] * TIP_BACK;
-        res.ext = (fromCentre ? Math.max(0, best.solidAt - f.t1) : best.solidAt) / pxPerMm;
+        res.ext = Math.max(0, extPx) / pxPerMm;
       } else if (any && Math.hypot(any[0] - f.x, any[1] - f.y) <= 6 * pxPerMm) { res.x = any[0]; res.y = any[1]; }
       res.dir = best.dir;
       return res;
@@ -660,16 +699,15 @@
         const v = Math.log((mass(ax, ay) + 0.1) / (mass(-ax, -ay) + 0.1)) + 1.5 * F.shape + (F.ext - R.ext) / 10;
         return v >= 0 ? F : R;
       };
-      if (elongation >= 2.5) pick = vote();
-      else {
-        // A compact blob (mostly the flights, seen face on): try every likely direction the
-        // dart could run in and keep the one it carries on furthest. If it doesn't carry on
-        // anywhere, go by the blob's shape if it has one, else by the usual direction.
+      // Try every likely direction the dart could run in from the blob's centre and keep the
+      // one it carries on furthest. When only the flights stand out (face on, or a black dart
+      // whose barrel hides over black segments), the blob's own shape says little about
+      // which way the dart runs.
+      const fromHub = () => {
         const cands = dirs.map(([dx, dy]) => { const l = Math.hypot(dx, dy) || 1; return [dx / l, dy / l]; });
         let top = 0;
         for (const [ux, uy] of cands) top = Math.max(top, mass(ux, uy));
-        const tried = [];
-        let best = null, bestScore = -Infinity;
+        const tried = [], found = [];
         for (const [ux, uy] of cands) {
           if (tried.some(([a, b]) => a * ux + b * uy > Math.cos((8 * Math.PI) / 180))) continue;
           tried.push([ux, uy]);
@@ -677,10 +715,28 @@
           if (m < 0.25 * top) continue;
           const r = follow(ux, uy, true);
           const score = r.ext / 10 + 0.5 * Math.log(m + 0.1);
-          if (r.ext >= 3 && score > bestScore) { bestScore = score; best = r; }
+          found.push({ r, m, score, ux, uy });
         }
-        pick = best || (elongation >= 1.5 ? vote() : follow(vx, vy));
-      }
+        {
+          // The best couple of directions again, this time letting the dart's line run
+          // anywhere across the blob (see follow).
+          found.sort((p, q) => q.score - p.score);
+          for (const f of found.slice(0, 2)) {
+            const r = follow(f.ux, f.uy, true, true), score = r.ext / 10 + 0.5 * Math.log(f.m + 0.1);
+            if (score > f.score) { f.r = r; f.score = score; }
+          }
+        }
+        let best = null, bestScore = -Infinity;
+        for (const f of found) if (f.r.ext >= 3 && f.score > bestScore) { bestScore = f.score; best = f.r; }
+        return best;
+      };
+      if (elongation >= 2.5) {
+        // A black dart's barrel can hide over black segments, leaving a blob that is only part
+        // of the dart and whose shape misleads, so also try every likely direction from it.
+        // (Not for light darts: there the extra freedom mostly finds soft shadows.)
+        const v = vote(), hub = faint && faint.hidden ? fromHub() : null;
+        pick = hub && hub.ext > v.ext + 10 ? hub : v;
+      } else pick = fromHub() || (elongation >= 1.5 ? vote() : follow(vx, vy));
     }
     ax = pick.dir[0]; ay = pick.dir[1];
     const tx = pick.x, ty = pick.y;
@@ -1599,7 +1655,7 @@
       const faintT = Math.max(thr * 0.5, 3 * this.noise * Math.sqrt(2 / this.settleFrames));
       const ref = this.ref;
       const mask = this.mask;
-      const kind = (i) => {
+      const kind0 = (i) => {
         if (!mask[i]) return 0;
         const g = gray[i], r = ref[i];
         if (Math.abs(g - r) <= faintT) return 0;
@@ -1608,7 +1664,36 @@
         return g < r && (r <= 45 || (g >= r * 0.2 && g <= r * 0.78)) ? 1 : 2;
       };
       // Object-like only because it got a little darker (could be the soft edge of a shadow).
-      kind.weak = (i) => gray[i] < ref[i] && gray[i] >= ref[i] * 0.2;
+      const weak = (i) => gray[i] < ref[i] && gray[i] >= ref[i] * 0.2;
+      // The blurred rim of a shadow is only a little darker, so it passes for an object: it
+      // can join the shadow's outline onto the dart where the two meet at the tip, or lead the
+      // tip search along the shadow. rim[i]: how many shadow-like pixels a slightly-darker
+      // pixel has around it (up to RIM_FULL).
+      const W = this.w, Hh = this.h, rim = new Uint8Array(W * Hh);
+      for (let y = 0; y < Hh; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          if (!mask[i] || !weak(i) || kind0(i) !== 2) continue;
+          let near = 0;
+          for (let dy = -2; dy <= 2 && near < RIM_FULL; dy++) {
+            const yy = y + dy;
+            if (yy < 0 || yy >= Hh) continue;
+            for (let dx = -2; dx <= 2; dx++) {
+              const xx = x + dx;
+              if (xx >= 0 && xx < W && kind0(yy * W + xx) === 1) near++;
+            }
+          }
+          rim[i] = Math.min(near, RIM_FULL);
+        }
+      }
+      // For finding the dart, any such rim counts as shadow.
+      const kind = (i) => (rim[i] ? 1 : kind0(i));
+      // The tip search needs a lighter touch: the steel point is also only a little darker
+      // than a light segment, and its end sits right by its own shadow. There a rim pixel can
+      // carry on the point but only one deep in a shadow's edge can't start it (see walk).
+      const walkKind = (i) => kind0(i);
+      walkKind.weak = weak;
+      walkKind.rim = (i) => rim[i] >= RIM_FULL;
       // Find the dart itself, leaving out its shadow where we can tell them apart. Shadows
       // only ever make the board darker, and not by much in a well-lit room, so among the
       // object-like patches pick the one with the most pixels that got lighter (flights,
@@ -1618,8 +1703,14 @@
       for (let i = 0; i < map.length; i++) if (map[i] && kind(i) === 2) obj[i] = 1;
       const strong = (i) => gray[i] > ref[i] + faintT || gray[i] < ref[i] * 0.2;
       let blob = bestBlob(obj, this.w, this.h, (b) => { let c = 0; for (const i of b) if (strong(i)) c++; return c + 0.25 * b.length; });
-      if (blob.length < this.minDart * 0.5) blob = largestBlob(map, this.w, this.h);
-      if (blob.length < this.minDart * 0.5) {
+      // A black dart seen from the side can show only a short stretch of barrel, but one that
+      // clearly isn't a shadow (much darker than any shadow). Keep it rather than fall back
+      // to the biggest change, which would then be the dart's shadow.
+      let clear = 0;
+      for (const i of blob) if (strong(i)) clear++;
+      const tooSmall = () => blob.length < this.minDart * 0.5 && clear < Math.max(12, this.minDart * 0.1);
+      if (tooSmall()) blob = largestBlob(map, this.w, this.h);
+      if (tooSmall()) {
         this.ref = raw;
         return null;
       }
@@ -1630,7 +1721,28 @@
       // Grow the dart into nearby object-like changes (to take in the thin point), then find
       // its front end and follow it to where it meets the board.
       const comp = growInto(blob, this.w, this.h, (i) => kind(i) === 2);
-      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirections(x, y), kind, pxPerMm, (x, y) => this.dartLengthAt(x, y));
+      {
+        // A black dart vanishes where it crosses black parts of the board (a black segment,
+        // the number ring, a black surround). If much of the dart is dark, it may be hiding
+        // over board of its own shade.
+        const shades = [];
+        for (const i of comp) if (gray[i] < ref[i] - faintT && gray[i] <= DARK_DART) shades.push(gray[i]);
+        if (shades.length >= Math.max(10, 0.15 * comp.length)) {
+          shades.sort((p, q) => p - q);
+          const lo = shades[Math.floor(shades.length * 0.1)] - faintT, hi = shades[Math.floor(shades.length * 0.9)] + faintT;
+          walkKind.hidden = (i) => mask[i] && ref[i] >= lo && ref[i] <= hi;
+        }
+      }
+      // The tip search asks how long a dart can look at many points along its way: work it
+      // out once per 8x8 pixel cell.
+      const lens = new Map();
+      const lenAt = (x, y) => {
+        const cx = Math.floor(x / 8), cy = Math.floor(y / 8), key = cy * 65536 + cx;
+        let v = lens.get(key);
+        if (v === undefined) { v = this.dartLengthAt(cx * 8 + 4, cy * 8 + 4); lens.set(key, v); }
+        return v;
+      };
+      const tip = findTipGeom(comp, this.w, this.h, (x, y) => this.tipDirections(x, y), walkKind, pxPerMm, lenAt);
       const board = applyHomography(this.H, tip.x, tip.y);
       const score = scoreAt(board[0], board[1]);
       this.ref = raw;

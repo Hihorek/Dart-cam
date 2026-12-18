@@ -1,6 +1,8 @@
 // Measures how close detected tips are to where darts really enter the board.
 // Usage: node tests/eval_tip.js [dartsPerCamera] [roi|full]
-// Env: SHADOW=off|soft (default hard), APP=1 (blur + Gaussian NOISE like the app), SHOW=<n> CAMI=<camera> writes /tmp/show.ppm, WORST=1, BYE=1.
+// Env: SHADOW=off|soft (default hard), APP=1 (blur + Gaussian NOISE like the app), SHOW=<n> CAMI=<camera> writes /tmp/show.ppm, WORST=1, BYE=1,
+// LOOK=dark, PORTRAIT=1, TARGET (see below). Igor's side-on setup with black darts:
+// LOOK=dark PORTRAIT=1 TARGET='[0,-200,0]' CAMS='[[-560,-150,450],[-700,-200,560],[-450,-500,700]]' APP=1 NOISE=1 DROOP=-25,15
 const V = require('../vision.js');
 const S = require('./sim3d.js');
 const N = +(process.argv[2] || 40);
@@ -11,6 +13,11 @@ const cams = process.env.CAMS ? JSON.parse(process.env.CAMS).map((pos) => ({ nam
   { name: 'left side', pos: [-700, -150, 1100] },
   { name: 'near front', pos: [80, -120, 1500] },
 ].concat(process.env.FRONT ? [{ name: 'front low', pos: [0, -150, 1000] }, { name: 'front level', pos: [40, 20, 1200] }] : []);
+// LOOK=dark: black darts, black surround, cream wall. PORTRAIT=1: the phone stands upright.
+// TARGET='[x,y,z]': where the phone points (board mm), so the board can sit off-centre.
+if (process.env.LOOK === 'dark') S.look.dark = true;
+const FRAME = process.env.PORTRAIT ? { fullW: 1080, fullH: 1920, fRatio: 1.3 } : { fullW: 1920, fullH: 1080 };
+const TARGET = process.env.TARGET ? JSON.parse(process.env.TARGET) : [0, 0, 0];
 // DROOP=lo,hi: how far the back of the dart drops (negative: flights higher than the point).
 const [DLO, DHI] = (process.env.DROOP || '4,22').split(',').map(Number);
 let seed = 11;
@@ -29,7 +36,7 @@ const NZ = process.env.APP ? { noiseStd: +(process.env.NOISE || 3) } : {};
 const blur = (g, W, H) => { const rgba = new Uint8ClampedArray(g.length * 4); for (let j = 0; j < g.length; j++) rgba[j * 4] = rgba[j * 4 + 1] = rgba[j * 4 + 2] = g[j]; return V.toGray(rgba, W, H); };
 // Crop to the board like the app does: bounding box of a 240 mm circle, processed at up to 720 px.
 function roiFor(pos) {
-  const full = S.makeCamera({ pos });
+  const full = S.makeCamera({ pos, target: TARGET, ...FRAME });
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (let k = 0; k < 72; k++) {
     const a = (k / 72) * Math.PI * 2;
@@ -41,7 +48,7 @@ function roiFor(pos) {
   return { roi, outW: Math.min(720, roi.w) };
 }
 for (const c of cams) {
-  const cam = MODE === 'roi' ? S.makeCamera({ pos: c.pos, ...roiFor(c.pos) }) : S.makeCamera({ pos: c.pos });
+  const cam = MODE === 'roi' ? S.makeCamera({ pos: c.pos, target: TARGET, ...FRAME, ...roiFor(c.pos) }) : S.makeCamera({ pos: c.pos, target: TARGET, ...FRAME });
   const board = S.renderBoard(cam);
   const H = V.computeHomography(S.calPoints(cam, 0.7), V.CAL_BOARD_POINTS);
   const errs = []; let ok = 0, missed = 0; const byEarlier = {};
