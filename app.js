@@ -11,6 +11,8 @@
   const proc = document.createElement('canvas');
   const pctx = proc.getContext('2d', { willReadFrequently: true });
   const PROC_WIDTH = 480;
+  // Shown in Settings and saved with test clips, to tell which version a phone is running.
+  const APP_VERSION = 11;
 
   let stream = null;
   let loopTimer = null;
@@ -306,25 +308,37 @@
   // ---------- Detection loop ----------
   let lastCheck = ''; // what the last look at the board found, for the debug line
   const eventLog = (window.dartcamLog = []);
+  // Every look the detector took at the board (how much changed, what it decided), for the
+  // debug line and for test clips, which then also cover the minutes before recording.
+  const lookLog = [];
+  let lastLook = null;
   function tick() {
     if (calibrating) return;
     if (!detector || video.readyState < 2) return;
     const gray = grabRoi();
     const ev = detector.processFrame(gray);
-    if (ev && ev.type !== 'moving') lastCheck = ev.type === 'dart' ? 'dart ' + ev.score.label : ev.type;
+    const look = detector.lastLook;
+    let newLook = null;
+    if (look && look !== lastLook) {
+      lastLook = newLook = look;
+      lookLog.push({ t: Math.round(performance.now()), ...look });
+      if (lookLog.length > 400) lookLog.shift();
+      const size = look.lowBar !== undefined ? `${look.count}, closer look ${look.lowBar}` : look.count;
+      lastCheck = `${look.result} (change ${size} px, dart needs ${look.need})`;
+    }
     if (ev) {
       // Recent events, for troubleshooting from the browser console (window.dartcamLog).
       eventLog.push({ t: Math.round(performance.now()), type: ev.type, label: ev.score && ev.score.label, tip: ev.tipPx && [+ev.tipPx.x.toFixed(1), +ev.tipPx.y.toFixed(1)], size: [detector.w, detector.h], motion: detector.lastMotion, limit: detector.lastLimit });
       if (eventLog.length > 200) eventLog.shift();
     }
-    if (rec) logClip(ev);
+    if (rec) logClip(ev, newLook);
     if ($('debugChk').checked) {
       drawDebug(gray);
       const d = detector;
       $('diag').textContent = `${d.moving ? 'Movement' : 'Still'} · moving patches ${d.lastMotion ?? 0} (counts from ${(d.lastLimit ?? 0) + 1}) · ` +
         `camera noise ${d.noise.toFixed(1)} · light ×${(d.lastFrameGain ?? 1).toFixed(2)} · ` +
         `shake ${!d.stab || !d.stab.patches ? 'off' : d.stab.ok ? `${d.stab.offset().toFixed(1)} px (jolt ${d.stab.jump.toFixed(1)})` : 'lost'} · ` +
-        `last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height} · view ${Math.round(d.viewAngle().deg)}°`;
+        `last check: ${lastCheck || 'none yet'} · close-up ${roiCanvas.width}×${roiCanvas.height} · view ${Math.round(d.viewAngle().deg)}° · v${APP_VERSION}`;
     }
     if (pendingAlign && !detector.moving && detector.still >= detector.settleFrames) {
       pendingAlign = false;
@@ -335,10 +349,21 @@
     if (ev.type === 'moving') setStatus('Movement…', 'warn');
     else setStatus('Watching the board', 'ok');
     if (ev.type === 'dart') {
-      addDart(ev.score, roiToNorm(ev.tipPx.x, ev.tipPx.y));
+      if (ev.newTurn && game && !game.winner && turnInfo().locked) {
+        // The darts were pulled without the app seeing it, and this dart landed on an empty
+        // board: it starts the next turn.
+        nextTurn();
+      }
+      if (game && (game.winner || turnInfo().locked)) {
+        setMessage(`Saw another dart (${ev.score.label}) after this turn was full. If a score above is wrong, tap it to fix it.`);
+      } else addDart(ev.score, roiToNorm(ev.tipPx.x, ev.tipPx.y));
     } else if (ev.type === 'cleared') {
       realign();
+      const n = game ? game.darts.length : 3, short = game && !game.winner && !turnInfo().locked && n < 3;
+      const who = game ? game.players[game.current].name : '';
       nextTurn();
+      // Darts pulled before three were scored: one was probably missed.
+      if (short) setMessage(`${who}'s turn ended with ${n} dart${n === 1 ? '' : 's'} scored. If one was missed, tap Undo and add it.`);
     } else if (ev.type === 'blocked') {
       // A big change is either someone standing in front or the phone being bumped.
       if (!realign()) setStatus('Something is in front of the board', 'warn');
@@ -419,9 +444,10 @@
     $('clipBtn').textContent = 'Record test clip';
   }
 
-  function logClip(ev) {
+  function logClip(ev, look) {
     const d = detector;
     rec.log.push({
+      look: look || undefined,
       t: Math.round(performance.now() - rec.start),
       motion: d.lastMotion, limit: d.lastLimit, lone: d.lastLone,
       noise: +d.noise.toFixed(2), blockNoise: +d.blockNoise.toFixed(2), light: +(d.lastFrameGain || 1).toFixed(3),
@@ -440,15 +466,29 @@
     const ext = type.includes('mp4') ? 'mp4' : 'webm';
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     const info = {
-      app: 'Dart Cam', when: new Date().toISOString(), userAgent: navigator.userAgent,
+      app: 'Dart Cam', version: APP_VERSION, when: new Date().toISOString(), userAgent: navigator.userAgent,
+      sensitivitySetting: +$('sens').value, clipStartMs: Math.round(r.start),
       video: { w: video.videoWidth, h: video.videoHeight }, proc: { w: proc.width, h: proc.height },
       setup: cal ? cal.points : null, offset, roi,
       detector: detector ? { w: detector.w, h: detector.h, threshold: detector.sensitivity, blockCount: detector.blockCount, minDart: detector.minDart, maxDart: detector.maxDart } : null,
       frames: r.log,
+      // The last few minutes before and during the clip (times in ms, like clipStartMs).
+      looks: lookLog.slice(), events: eventLog.slice(),
     };
+    const logText = JSON.stringify(info);
+    let parts = r.chunks;
+    if (ext === 'mp4') {
+      // Also tuck the log into the video file itself, as an MP4 "free" box (which players
+      // skip), so it arrives even when only the video gets sent on.
+      const body = new TextEncoder().encode('DARTCAM-LOG\n' + logText);
+      const head = new Uint8Array(8);
+      new DataView(head.buffer).setUint32(0, body.length + 8);
+      head.set([0x66, 0x72, 0x65, 0x65], 4); // 'free'
+      parts = r.chunks.concat([head, body]);
+    }
     clipFiles = [
-      new File(r.chunks, `dartcam-clip-${stamp}.${ext}`, { type }),
-      new File([JSON.stringify(info)], `dartcam-log-${stamp}.txt`, { type: 'text/plain' }),
+      new File(parts, `dartcam-clip-${stamp}.${ext}`, { type }),
+      new File([logText], `dartcam-log-${stamp}.txt`, { type: 'text/plain' }),
     ];
     $('clipSendBtn').hidden = false;
     $('clipStatus').textContent = `Test clip ready (${(clipFiles[0].size / 1e6).toFixed(1)} MB). Tap "Send test clip" to save or share it.`;
@@ -742,6 +782,7 @@
   }
 
   // ---------- Buttons ----------
+  $('versionLine').textContent = `Dart Cam version ${APP_VERSION}`;
   $('startBtn').onclick = () => { if (!stream) startCamera(); };
   $('calBtn').onclick = () => (calibrating ? cancelCalibration() : startCalibration());
   $('doneBtn').onclick = finishCalibration;

@@ -460,6 +460,10 @@
   const RIM_FULL = 6;
   // A change to less than this fraction of the board's brightness is darker than shadows get.
   const DARK_POINT = 0.45;
+  // A movement spell up to this many frames (3 s) can be a throw (see evaluate's opts.thrown).
+  const THROW_FRAMES = 30;
+  // Pulling darts out takes longer than this (half a second); a dart dropping out doesn't.
+  const BRIEF_FRAMES = 5;
 
   // more: optional { pointEnd(x, y, ux, uy), pxPerMmAlong(x, y, ux, uy) } (see DartDetector).
   function findTipGeom(blob, w, h, vp, faint, pxPerMm, maxWalk = Infinity, more = {}) {
@@ -802,7 +806,8 @@
           // but can't be seen (a dark point on a dark segment). It reaches the board about a
           // point's length on.
           const q = pointEnd(pick.x, pick.y, pick.dir[0], pick.dir[1]);
-          if (q) pick = { ...pick, x: q[0], y: q[1] };
+          // (Never further than a point can reach, in case the camera model is off.)
+          if (q && Math.hypot(q[0] - pick.x, q[1] - pick.y) <= 60 * (more.pxPerMmAlong ? more.pxPerMmAlong(pick.x, pick.y, pick.dir[0], pick.dir[1]) : pxPerMm)) pick = { ...pick, x: q[0], y: q[1] };
         }
       } else pick = fromHub() || (elongation >= 1.5 ? vote() : follow(vx, vy));
     }
@@ -1287,6 +1292,7 @@
       this.prev = null;
       this.prevBlocks = null;
       this.ref = null;
+      this.emptyRef = null;
       this.moving = false;
       this.still = 0;
       this.dartsThisTurn = 0;
@@ -1326,6 +1332,7 @@
     // Forget the reference picture; a new one is taken once the picture is steady.
     resetReference() {
       this.ref = null;
+      this.emptyRef = null;
       this.acc.fill(0);
       this.accN = 0;
     }
@@ -1513,8 +1520,10 @@
     }
 
     // Call when the board has been cleared by hand.
-    clearBoard(gray) {
+    // empty: the board is known to have no darts in it now.
+    clearBoard(gray, empty) {
       this.ref = gray || this.lastAvg || this.prev;
+      if (empty || (gray && !this.emptyRef)) this.emptyRef = this.ref;
       this.dartsThisTurn = 0;
     }
 
@@ -1643,6 +1652,7 @@
       if (!this.ref) {
         if (this.accN >= this.settleFrames) {
           this.ref = this.lastAvg = this.takeAverage();
+          if (!this.dartsThisTurn) this.emptyRef = this.ref;
           // Follow patches of this cleaner, averaged picture from now on (it is already
           // lined up with the anchor).
           if (this.stab && this.stab.ok) this.stab.setAnchor(this.ref, true);
@@ -1660,8 +1670,11 @@
           this.lastAvg = avg;
           this.runBlocks = null;
           const n = countDiff(this.matchBrightness(avg), this.ref, this.mask, this.threshold());
+          this.note({ check: true, count: n, thr: Math.round(this.threshold()), result: n < this.minDart ? 'same' : 'look again' });
           if (n < this.minDart) {
-            // The reference follows the camera's current brightness.
+            // The reference follows the camera's current brightness (and so does the empty
+            // board, while the board is empty).
+            if (this.emptyRef === this.ref) this.emptyRef = avg;
             this.ref = avg;
             return null;
           }
@@ -1675,13 +1688,14 @@
       }
       if (this.still < this.settleFrames) return null;
       this.moving = false;
+      const spell = this.movingFor;
       this.movingFor = 0;
       this.runBlocks = null;
       const late = this.lateCheck;
       this.lateCheck = false;
       const avg = this.takeAverage();
       this.lastAvg = avg;
-      const ev = this.evaluate(avg);
+      const ev = this.evaluate(avg, { thrown: !late && spell <= THROW_FRAMES, brief: late || spell <= BRIEF_FRAMES });
       if (ev && ev.type === 'blocked') {
         // Very different with nothing moving, three looks in a row (about four seconds):
         // not a person (people move), so the light or the camera changed. Start again from
@@ -1693,7 +1707,10 @@
             // The camera moved too far to follow: start again from what it sees now.
             this.stab.setAnchor(this.lastInput);
             this.resetReference();
-          } else this.ref = avg;
+          } else {
+            this.ref = avg;
+            this.emptyRef = this.dartsThisTurn ? null : avg;
+          }
           return { type: 'rebased' };
         }
       } else this.stale = 0;
@@ -1714,25 +1731,107 @@
       return out;
     }
 
+    // Leave out of a change map the spots that keep flickering on their own (a reflection, a
+    // screen; see blockMotion), which would otherwise pass for a dart after a bounce-out.
+    // Returns how many changed pixels it took out.
+    dropFlicker(map) {
+      const cr = this.chronic;
+      if (!cr) return 0;
+      const w = this.w, bw = this.bw, bh = this.bh;
+      let n = 0;
+      for (let i = 0; i < map.length; i++) {
+        if (!map[i]) continue;
+        const bx = (i % w) >> 2, by = ((i / w) | 0) >> 2;
+        if (bx < bw && by < bh && cr[by * bw + bx] > 0.35) { map[i] = 0; n++; }
+      }
+      return n;
+    }
+
+    // What the last look at the board found (for the debug line and test clips).
+    note(info) {
+      this.lastLook = { n: (this.lastLook ? this.lastLook.n : 0) + 1, need: this.minDart, ...info };
+    }
+
     // raw: a settled (averaged) picture. It is compared after undoing any change in the
     // light; whenever it becomes the new reference, it is kept as the camera sees it now.
-    evaluate(raw) {
+    // opts.thrown: the picture settled after a short spell of movement, as after a throw.
+    // opts.brief: the movement was too short for someone pulling darts out.
+    evaluate(raw, opts = {}) {
+      const wasEmpty = !!this.emptyRef && this.emptyRef === this.ref;
       const gray = this.matchBrightness(raw);
-      const thr = this.threshold();
-      const { map, count } = diffMap(gray, this.ref, this.mask, this.w, this.h, thr);
+      let thr = this.threshold();
+      let { map, count } = diffMap(gray, this.ref, this.mask, this.w, this.h, thr);
+      count -= this.dropFlicker(map);
+      const first = count;
+      let lowBar;
+      if (count < this.minDart && opts.thrown && this.dartsThisTurn < 3) {
+        // Right after a throw, a dart that changes only a small patch (half hidden behind
+        // another dart, or mostly over board of its own colour) deserves a second look with a
+        // lower bar. Camera noise in an averaged picture stays far below it, and the dart
+        // still has to pass the size checks below.
+        const thr2 = Math.max(thr * 0.6, 12);
+        if (thr2 < thr) {
+          const again = diffMap(gray, this.ref, this.mask, this.w, this.h, thr2);
+          again.count -= this.dropFlicker(again.map);
+          lowBar = again.count;
+          if (again.count >= this.minDart) ({ map, count } = again), thr = thr2;
+        }
+      }
       this.lastDiff = map;
+      const look = { count: first, thr: Math.round(thr), lowBar, thrown: !!opts.thrown };
       if (count < this.minDart) {
         // Nothing real changed; soak up slow lighting changes.
+        this.note({ ...look, result: 'small change' });
+        if (this.emptyRef === this.ref) this.emptyRef = raw;
         this.ref = raw;
         return null;
       }
-      if (this.dartsThisTurn >= 3) {
+      // Were darts taken out, or did something new arrive? Compare with the board as it looked
+      // with no darts in it: changed pixels that went back to the empty board are darts pulled
+      // (or dropping) out; changed pixels that were empty board before are something new.
+      // Counting darts alone goes wrong for the rest of the turn once one dart is missed or a
+      // change is taken for a dart, so this decides wherever it can tell.
+      let removal = false, addition = false, empty = false;
+      if (this.emptyRef) {
+        let back = 0, added = count;
+        if (!wasEmpty) {
+          const E = matchTone(this.emptyRef, this.ref, this.mask, this.w, this.h, this.noise).out;
+          const r0 = this.ref;
+          added = 0;
+          for (let i = 0; i < map.length; i++) {
+            if (!map[i]) continue;
+            if (Math.abs(gray[i] - E[i]) <= thr) back++;
+            else if (Math.abs(r0[i] - E[i]) <= thr) added++;
+          }
+          removal = back >= 0.3 * count && back > added;
+          empty = removal && diffMap(gray, E, this.mask, this.w, this.h, thr).count < this.minDart;
+        }
+        addition = !removal && added >= this.minDart && added >= 0.3 * count;
+        look.back = back;
+        look.added = added;
+      }
+      if (removal) {
+        // The board is empty again after a turn: it's over, however many darts we counted
+        // (one may have been missed). Otherwise a dart fell out, or only some were pulled.
+        if (this.dartsThisTurn >= 3 || (empty && this.dartsThisTurn > 0 && !opts.brief)) {
+          this.note({ ...look, result: 'cleared' });
+          this.clearBoard(raw, empty);
+          return { type: 'cleared' };
+        }
+        this.note({ ...look, result: empty ? 'board empty' : 'dart taken out' });
+        this.ref = raw;
+        if (empty) this.emptyRef = raw;
+        return null;
+      }
+      if (this.dartsThisTurn >= 3 && !addition) {
         // After three darts the next settled change is the darts being pulled out.
+        this.note({ ...look, result: 'cleared' });
         this.clearBoard(raw);
         return { type: 'cleared' };
       }
       if (count > this.maxDart) {
         // Something big is in the way (a person). Wait for it to move.
+        this.note({ ...look, result: 'blocked' });
         return { type: 'blocked' };
       }
       // How each pixel changed: 0 = not, 1 = darker like a shadow, 2 = like an object.
@@ -1798,6 +1897,7 @@
       const tooSmall = () => blob.length < this.minDart * 0.5 && clear < Math.max(12, this.minDart * 0.1);
       if (tooSmall()) blob = largestBlob(map, this.w, this.h);
       if (tooSmall()) {
+        this.note({ ...look, blob: blob.length, clear, result: 'no dart shape' });
         this.ref = raw;
         return null;
       }
@@ -1835,9 +1935,15 @@
       });
       const board = applyHomography(this.H, tip.x, tip.y);
       const score = scoreAt(board[0], board[1]);
+      // extra: a dart after the turn was already full (so a change earlier in the turn was
+      // taken for a dart, or the player threw after the turn ended). newTurn: and the board
+      // was empty before it, so the darts were pulled without us noticing: it's the first
+      // dart of the next turn.
+      const extra = this.dartsThisTurn >= 3, newTurn = extra && wasEmpty;
+      this.note({ ...look, blob: blob.length, clear, result: (newTurn ? 'next turn dart ' : extra ? 'extra dart ' : 'dart ') + score.label });
       this.ref = raw;
-      this.dartsThisTurn++;
-      return { type: 'dart', tipPx: { x: tip.x, y: tip.y }, board, score, blobSize: blob.length, axis: tip.axis, expected: tip.expected };
+      this.dartsThisTurn = newTurn ? 1 : this.dartsThisTurn + 1;
+      return { type: 'dart', tipPx: { x: tip.x, y: tip.y }, board, score, blobSize: blob.length, axis: tip.axis, expected: tip.expected, extra, newTurn };
     }
   }
 

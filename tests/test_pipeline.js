@@ -81,6 +81,12 @@ const want = darts.map((d) => V.scoreAt(d.x, d.y).label);
 const thrown = [];
 for (let i = 0; i < 15; i++) frame([]);
 for (const d of darts) {
+  if (process.env.BOUNCE) {
+    // BOUNCE=1: first a throw that bounces out (movement, then nothing new on the board).
+    for (let k = 0; k < 5; k++) { gain = 1 + 0.06 * Math.sin((k / 4) * Math.PI); frame(thrown, Math.round(cam.W * (0.1 + 0.12 * k))); }
+    gain = 1.02;
+    for (let k = 0; k < 12; k++) frame(thrown);
+  }
   // A hand comes into view and the camera brightens a little (auto exposure), then settles back.
   for (let k = 0; k < 5; k++) { gain = 1 + 0.06 * Math.sin((k / 4) * Math.PI); frame(thrown, Math.round(cam.W * (0.1 + 0.12 * k))); }
   thrown.push(d);
